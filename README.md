@@ -58,10 +58,9 @@ and writes in one run, or latency precise enough to tell fast servers apart.
 - **Latency counts from when a request was due**, not from when it was sent. If
   the server stalls, the requests that had to wait show it. (Tools that skip
   this hide the worst delays, known as coordinated omission.)
-- **Use `-spin` when the server runs on the same machine.** Otherwise the server
-  spends processor time waking loadpump up for every reply. In our test that
-  cost Express on Node about 20% of its speed. It keeps the tool's cores fully
-  busy.
+- **Leave `-spin` off.** An earlier version of this page suggested it when the
+  server runs on the same machine. Further tests showed it slows the server
+  down; 0.2.0 replaces it with something better.
 - **Check `failed` and `unsent`** before trusting a latency. `unsent` means the
   server was too slow for the rate, and every connection was in use.
 
