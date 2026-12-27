@@ -108,6 +108,9 @@ def main():
            "--ulimit", "nofile=65536:65536", *server)
     assert r.returncode == 0, r.stderr
 
+    def server_cpu_us():
+        return int(re.search(r"usage_usec (\d+)", sh("docker", "exec", "lp-server", "cat", "/sys/fs/cgroup/cpu.stat").stdout)[1])
+
     def get(path):
         return sh("docker", "run", "--rm", "--network", "lp-net", "alpine:3.25.0", "wget", "-qO-",
                   "http://lp-server:8000" + path).stdout
@@ -121,26 +124,28 @@ def main():
             for name, (cmd, read) in tools[k:] + tools[:k]:
                 if known:
                     get("/count")  # resets it
+                before = server_cpu_us()
                 image = "loadpump" if name == "loadpump" else "loadpump-compare"
                 r = sh("docker", "run", "--rm", "--network", "lp-net", "--cpuset-cpus", a.tool_cpus, "--ulimit",
                        "nofile=65536:65536", "--entrypoint", "sh", image, "-c", f"{cmd}; echo @@; cat /sys/fs/cgroup/cpu.stat")
+                served = server_cpu_us() - before
                 out, _, stat = r.stdout.partition("@@")
                 try:
                     n, p50, p99 = read(out)
                 except Exception as e:
                     raise SystemExit(f"{name}: {e!r}\n{out[-800:]}{r.stderr[-800:]}")
                 cpu_us = int(re.search(r"usage_usec (\d+)", stat)[1])
-                rows.setdefault(name, []).append((n / a.seconds, p50, p99, cpu_us / n, int(get("/count")) / n if known else None))
+                rows.setdefault(name, []).append((n / a.seconds, p50, p99, cpu_us / n, served / n, int(get("/count")) / n if known else None))
     finally:
         sh("docker", "rm", "-f", "lp-server")
         sh("docker", "network", "rm", "lp-net")
 
-    print(f"| Tool | Requests/s | p50 ms | p99 ms (lowest to highest) | CPU µs/request |{' Server counted |' if known else ''}")
-    print(f"|---|--:|--:|--:|--:|{'--:|' if known else ''}")
+    print(f"| Tool | Requests/s | p50 ms | p99 ms (lowest to highest) | Tool CPU µs/request | Server CPU µs/request |{' Server counted |' if known else ''}")
+    print(f"|---|--:|--:|--:|--:|--:|{'--:|' if known else ''}")
     for name, rs in sorted(rows.items(), key=lambda kv: -statistics.median(r[0] for r in kv[1])):
         med = lambda i: statistics.median(r[i] for r in rs)
         lat = f"{med(1):.2f} | {med(2):.2f} ({min(r[2] for r in rs):.2f} to {max(r[2] for r in rs):.2f})" if rs[0][1] is not None else "– | –"
-        print(f"| {name} | {med(0):,.0f} | {lat} | {med(3):.1f} |" + (f" {med(4):.2%} |" if known else ""))
+        print(f"| {name} | {med(0):,.0f} | {lat} | {med(3):.1f} | {med(4):.1f} |" + (f" {med(5):.2%} |" if known else ""))
 
 
 if __name__ == "__main__":

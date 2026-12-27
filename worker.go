@@ -45,7 +45,6 @@ type config struct {
 	duration int64
 	timeout  int64
 	needle   []byte
-	spin     bool // never sleep: poll in a loop
 }
 
 // worker is one thread: its own epoll, connections and counters, so threads
@@ -88,6 +87,8 @@ func raw(trap, a, b, c uintptr) (int, syscall.Errno) {
 
 func (w *worker) run() {
 	runtime.LockOSThread()
+	const setTimerSlack = 29 // wake when asked, not up to 50 us later
+	syscall.RawSyscall(syscall.SYS_PRCTL, setTimerSlack, 1, 0)
 	w.buf = make([]byte, 256<<10)
 	w.errs = map[string]int{}
 	var err error
@@ -108,7 +109,7 @@ func (w *worker) run() {
 	over := false
 	for {
 		now := w.now()
-		wait := int64(10 * time.Millisecond)
+		wait := nap
 		if w.rate > 0 && !over {
 			// The pass that finds the time up still sends what came due
 			// since the last one, on whatever connections are left.
@@ -146,10 +147,10 @@ func (w *worker) run() {
 			w.owed--
 			w.send(now)
 		}
-		if w.spin || (w.owed > 0 && now < end) {
-			wait = 0
+		if w.owed == 0 || now >= end {
+			sleep(min(wait, nap))
 		}
-		n := w.poll(events, wait)
+		n := w.poll(events)
 		for _, ev := range events[:n] {
 			w.event(int(ev.Fd), ev.Events)
 		}
@@ -172,17 +173,32 @@ func (w *worker) due(i int) int64 {
 	return w.start + int64(float64(i*w.workers+w.id)*1e9/w.rate)
 }
 
-const sysEpollPwait2 = 441 // the same on every architecture; Linux 5.11
+// nap is the longest a thread sleeps before it looks for replies again.
+//
+// It sleeps on its own timer, never in epoll. A thread that waits in epoll is
+// woken by the reply, and the kernel does that work on the core that sent it:
+// the server's, when both run on one machine. That made servers look up to 40%
+// slower than they are. Asking epoll without a pause is no better, as the
+// server's core then has to wait for its lock.
+const nap = int64(20 * time.Microsecond)
 
-func (w *worker) poll(events []syscall.EpollEvent, wait int64) int {
-	ts := syscall.NsecToTimespec(max(wait, 0))
-	n, _, e := syscall.RawSyscall6(sysEpollPwait2, uintptr(w.epfd), uintptr(unsafe.Pointer(&events[0])),
-		uintptr(len(events)), uintptr(unsafe.Pointer(&ts)), 0, 0)
+func sleep(ns int64) {
+	if ns <= 0 {
+		return
+	}
+	ts := syscall.NsecToTimespec(ns)
+	syscall.RawSyscall(syscall.SYS_NANOSLEEP, uintptr(unsafe.Pointer(&ts)), 0, 0)
+}
+
+// poll returns the connections that have something to say, without waiting.
+func (w *worker) poll(events []syscall.EpollEvent) int {
+	n, _, e := syscall.RawSyscall6(syscall.SYS_EPOLL_PWAIT, uintptr(w.epfd), uintptr(unsafe.Pointer(&events[0])),
+		uintptr(len(events)), 0, 0, 0)
 	if e == syscall.EINTR {
 		return 0
 	}
 	if e != 0 {
-		panic("epoll_pwait2 (needs Linux 5.11 or later): " + e.Error())
+		panic("epoll_pwait: " + e.Error())
 	}
 	return int(n)
 }
