@@ -13,6 +13,10 @@ func Cannot(cfg load.Config) string {
 		return Missing
 	case cfg.Flow != nil:
 		return "the fast engine does not run flows"
+	case cfg.Redirects > 0:
+		return "the fast engine does not follow redirects"
+	case cfg.Proxy != nil:
+		return "the fast engine does not use a proxy"
 	}
 	var host, scheme string
 	for i, t := range cfg.Targets {

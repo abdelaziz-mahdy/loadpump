@@ -7,6 +7,7 @@ package fast
 import (
 	"bytes"
 	"crypto/tls"
+	"maps"
 	"net"
 	"net/url"
 	"runtime"
@@ -45,13 +46,14 @@ const Missing = ""
 // setup is a config made ready to send.
 type setup struct {
 	load.Config
-	addr    *net.TCPAddr
+	addr    net.Addr
 	tls     *tls.Config // nil = plain HTTP
 	reqs    [][]byte
 	reqs2   []*h2Request // in place of reqs with http2
 	isGet   []bool
 	conns   int // this worker's: exact in a closed loop, the most in an open one
 	workers int
+	quota   int // of cfg.Requests, this worker's share
 }
 
 func prepare(cfg load.Config) (*setup, error) {
@@ -68,6 +70,13 @@ func prepare(cfg load.Config) (*setup, error) {
 		if cfg.Http2 {
 			s.reqs2 = append(s.reqs2, wire2(t, u))
 		} else {
+			if cfg.NoKeepAlive {
+				t.Header = maps.Clone(t.Header)
+				if t.Header == nil {
+					t.Header = map[string][]string{}
+				}
+				t.Header["Connection"] = []string{"close"}
+			}
 			s.reqs = append(s.reqs, wire(t, u))
 		}
 		s.isGet = append(s.isGet, t.Method == "GET")
@@ -84,11 +93,16 @@ func prepare(cfg load.Config) (*setup, error) {
 		if cfg.Http2 {
 			proto = "h2"
 		}
-		s.tls = &tls.Config{ServerName: first.Hostname(), InsecureSkipVerify: cfg.Insecure,
-			DynamicRecordSizingDisabled: true, NextProtos: []string{proto}, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
+		s.tls = cfg.TLS(first.Hostname())
+		s.tls.NextProtos = []string{proto}
 	}
+	network, to := cfg.Dial(net.JoinHostPort(first.Hostname(), port))
 	var err error
-	s.addr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(first.Hostname(), port))
+	if network == "unix" {
+		s.addr = &net.UnixAddr{Name: to}
+	} else {
+		s.addr, err = net.ResolveTCPAddr(network, to)
+	}
 	return s, err
 }
 
@@ -103,6 +117,9 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 	// The run allocates next to nothing, and threads that sit in raw system
 	// calls would hold up a collection.
 	runtime.GC()
+	if cfg.Requests > 0 {
+		conns = min(conns, cfg.Requests)
+	}
 	workers = max(1, min(workers, conns))
 	if cfg.tls == nil {
 		defer debug.SetGCPercent(debug.SetGCPercent(-1))
@@ -123,6 +140,7 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 	for i := range ws {
 		c := *cfg
 		c.conns = share(conns, workers, i) * cfg.Streams
+		c.quota = share(cfg.Requests, workers, i)
 		ws[i] = &worker{setup: &c, id: i, begin: begin}
 		all[i] = &ws[i].Stats
 		all[i].Start = int64(20 * time.Millisecond)
@@ -154,7 +172,11 @@ func share(total, workers, id int) int {
 }
 
 // sockaddr is a as the connect call takes it.
-func sockaddr(a *net.TCPAddr) (syscall.Sockaddr, int) {
+func sockaddr(to net.Addr) (syscall.Sockaddr, int) {
+	if u, ok := to.(*net.UnixAddr); ok {
+		return &syscall.SockaddrUnix{Name: u.Name}, syscall.AF_UNIX
+	}
+	a := to.(*net.TCPAddr)
 	if ip := a.IP.To4(); ip != nil {
 		return &syscall.SockaddrInet4{Port: a.Port, Addr: [4]byte(ip)}, syscall.AF_INET
 	}
@@ -204,7 +226,9 @@ func (w *worker) run() {
 			time.Sleep(time.Millisecond)
 		}
 		for range w.setup.conns {
-			w.send(w.now())
+			if w.more() {
+				w.send(w.now())
+			}
 		}
 	}
 	sweep := w.Start
@@ -233,6 +257,9 @@ func (w *worker) run() {
 				w.send(due)
 			}
 		}
+		if !w.more() {
+			end = min(end, now)
+		}
 		if now >= end && w.busy == 0 && (over || w.Rate == 0) {
 			break
 		}
@@ -259,7 +286,7 @@ func (w *worker) run() {
 		// A failure is made up for here, not where it happened: if every new
 		// connection fails at once, sending from there would never return.
 		for range w.owed {
-			if now >= end {
+			if now >= end || !w.more() {
 				break
 			}
 			w.owed--
@@ -301,6 +328,9 @@ func (w *worker) run() {
 	}
 	syscall.Close(w.poller.fd)
 }
+
+// more reports whether -n leaves a request to send.
+func (w *worker) more() bool { return w.Requests == 0 || w.next < w.quota }
 
 // due is when this worker's i-th request should go out. The workers take
 // turns, so together they send at an even rate.
@@ -504,14 +534,14 @@ func (w *worker) finish(i int) {
 		w.In += c.r.size
 	}
 	w.record(c, ok)
-	if c.r.close {
+	if c.r.close || w.NoKeepAlive {
 		w.drop(i)
 	} else {
 		c.state = idle
 		w.free = append(w.free, i)
 	}
 	if w.Rate == 0 {
-		if now := w.now(); now < w.Start+w.Duration {
+		if now := w.now(); now < w.Start+w.Duration && w.more() {
 			w.send(now)
 		}
 	}

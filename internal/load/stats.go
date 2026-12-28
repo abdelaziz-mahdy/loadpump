@@ -148,7 +148,6 @@ func (s *Summary) Stopped(g *GiveUp, start int64) {
 
 func (s Summary) Print(w io.Writer, seconds float64) {
 	if s.StoppedS > 0 {
-		seconds = s.StoppedS
 		fmt.Fprintf(w, "gave up     after %.1f s: too many slow or failed requests\n", seconds)
 	}
 	fmt.Fprintf(w, "requests    %d in %.1f s, %.0f a second\n", s.Requests, seconds, float64(s.Requests)/seconds)

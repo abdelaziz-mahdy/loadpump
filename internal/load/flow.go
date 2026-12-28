@@ -41,6 +41,11 @@ func Number(n int) Value { return Value{strconv.Itoa(n), true} }
 
 func ReadFlow(r io.Reader, cfg *Config) error {
 	known := []string{"user", "turn"}
+	if len(cfg.Data) > 0 {
+		for k := range cfg.Data[0] {
+			known = append(known, k)
+		}
+	}
 	repeats := false
 	err := lines(r, func(line []byte) error {
 		s := &Step{Method: "GET"}

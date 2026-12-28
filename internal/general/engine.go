@@ -7,9 +7,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"regexp"
 	"runtime"
 	"strings"
@@ -30,7 +32,7 @@ type engine struct {
 	start, end int64
 	reqs       []*http.Request // the targets, ready to send
 	shards     []*shard
-	sessions   tls.ClientSessionCache
+	tls        *tls.Config
 	opened     peak // connections; Go adds some when an HTTP/2 server takes fewer requests on one than -streams
 
 	mu    sync.Mutex
@@ -62,6 +64,7 @@ type user struct {
 	*shard
 	id   int
 	rt   *http.Transport
+	get  func(*http.Request) (*http.Response, error)
 	work chan job
 	buf  []byte
 	body bytes.Buffer
@@ -82,7 +85,7 @@ func (e *engine) now() int64 { return int64(time.Since(e.begin)) }
 
 func Run(cfg load.Config, conns, threads int) (load.Summary, error) {
 	runtime.GOMAXPROCS(threads + 1)
-	e := &engine{Config: cfg, begin: time.Now(), start: int64(20 * time.Millisecond), sessions: tls.NewLRUClientSessionCache(0)}
+	e := &engine{Config: cfg, begin: time.Now(), start: int64(20 * time.Millisecond), tls: cfg.TLS("")}
 	e.end = e.start + cfg.Duration
 	for _, t := range cfg.Targets {
 		e.reqs = append(e.reqs, load.Request(t))
@@ -144,7 +147,11 @@ func (e *engine) closed(users int) {
 				time.Sleep(time.Duration(e.start - now))
 			}
 			for now := e.now(); now < e.end; now = e.now() {
-				u.do(job{int(next.Add(1) - 1), now})
+				n := int(next.Add(1) - 1)
+				if e.Requests > 0 && n >= e.Requests {
+					return
+				}
+				u.do(job{n, now})
 			}
 		})
 	}
@@ -248,6 +255,22 @@ func (e *engine) add() *user {
 	if e.Flow != nil {
 		u.jar, _ = cookiejar.New(nil) // never fails without options
 		u.vars, u.once = map[string]load.Value{}, make([]bool, len(e.Flow))
+		if len(e.Data) > 0 {
+			maps.Copy(u.vars, e.Data[id%len(e.Data)])
+		}
+	}
+	u.get = u.rt.RoundTrip
+	if e.Redirects > 0 {
+		c := &http.Client{Transport: u.rt, CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if len(via) > e.Redirects {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		}}
+		if u.jar != nil {
+			c.Jar = u.jar
+		}
+		u.get = c.Do
 	}
 	e.users = append(e.users, u)
 	return u
@@ -257,10 +280,14 @@ func (e *engine) transport(s *shard) *http.Transport {
 	var dialer net.Dialer
 	t := &http.Transport{
 		DisableCompression:  true, // count and check what the server sent
+		DisableKeepAlives:   e.NoKeepAlive,
 		MaxIdleConnsPerHost: e.Streams,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: e.Insecure, ClientSessionCache: e.sessions},
+		TLSClientConfig:     e.tls.Clone(),
 		Protocols:           new(http.Protocols),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if e.Proxy == nil {
+				network, addr = e.Dial(addr)
+			}
 			c, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
@@ -268,6 +295,9 @@ func (e *engine) transport(s *shard) *http.Transport {
 			e.opened.add(1)
 			return &counted{Conn: c, s: s, open: &e.opened}, nil
 		},
+	}
+	if e.Proxy != nil {
+		t.Proxy = http.ProxyURL(e.Proxy)
 	}
 	if e.Http2 {
 		t.MaxConnsPerHost = 1 // else the first requests open one each
@@ -336,7 +366,7 @@ func (u *user) send(r *http.Request, keep bool) (int, http.Header, error) {
 	if r.GetBody != nil {
 		r.Body, _ = r.GetBody()
 	}
-	resp, err := u.rt.RoundTrip(r)
+	resp, err := u.get(r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -370,6 +400,10 @@ func reason(err error) string {
 		return op.Err.Error()
 	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "server closed idle connection"):
 		return "connection closed before the reply ended"
+	}
+	var in *url.Error // names the address, which may differ each time
+	if errors.As(err, &in) {
+		err = in.Err
 	}
 	return streamID.ReplaceAllString(err.Error(), "stream")
 }

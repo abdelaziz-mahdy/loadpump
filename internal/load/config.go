@@ -5,12 +5,15 @@ package load
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 )
 
 // Target is one request, as vegeta writes it.
@@ -34,9 +37,36 @@ type Config struct {
 	Targets []Target
 	Flow    []*Step // set = run these in order instead of targets
 
-	Http2    bool
-	Streams  int // requests at once on a connection
+	Http2       bool
+	Streams     int // requests at once on a connection
+	Requests    int // stop after this many; 0 = at Duration. Only for a closed loop
+	NoKeepAlive bool
+
 	Insecure bool
+	Roots    *x509.CertPool    // nil = the system's
+	Certs    []tls.Certificate // to show the server
+
+	ConnectTo string             // host:port or unix:/path in place of the URL's; "" = the URL's
+	Proxy     *url.URL           // nil = none
+	Redirects int                // how many to follow
+	Data      []map[string]Value // one for each user of a flow
+}
+
+// TLS is how to reach host over TLS, or anything if host is "".
+func (c *Config) TLS(host string) *tls.Config {
+	return &tls.Config{ServerName: host, InsecureSkipVerify: c.Insecure, RootCAs: c.Roots, Certificates: c.Certs,
+		DynamicRecordSizingDisabled: true, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
+}
+
+// Dial is the network and address to connect to for a URL's address.
+func (c *Config) Dial(address string) (network, to string) {
+	if path, ok := strings.CutPrefix(c.ConnectTo, "unix:"); ok {
+		return "unix", path
+	}
+	if c.ConnectTo != "" {
+		address = c.ConnectTo
+	}
+	return "tcp", address
 }
 
 // lines calls f with each line that is not blank.

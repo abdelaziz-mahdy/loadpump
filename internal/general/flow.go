@@ -74,14 +74,16 @@ func (u *user) step(s *load.Step) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, c := range u.jar.Cookies(r.URL) {
-		r.AddCookie(c)
+	if u.Redirects == 0 { // else the client does it, for each address on the way
+		for _, c := range u.jar.Cookies(r.URL) {
+			r.AddCookie(c)
+		}
 	}
 	code, header, err := u.send(r, s.Contains != "" || len(s.Save) > 0)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", s.Name, err)
 	}
-	if len(header["Set-Cookie"]) > 0 {
+	if u.Redirects == 0 && len(header["Set-Cookie"]) > 0 {
 		u.jar.SetCookies(r.URL, (&http.Response{Header: header}).Cookies())
 	}
 	return code, s.Check(code, header, u.body.Bytes(), u.vars)

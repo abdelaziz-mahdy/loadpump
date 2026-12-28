@@ -41,6 +41,22 @@ func main() {
 	http2 := flag.Bool("http2", false, "speak HTTP/2, also to http:// addresses")
 	streams := flag.Int("streams", 1, "with -http2: requests at once on each connection")
 	insecure := flag.Bool("insecure", false, "accept any HTTPS certificate")
+	number := flag.Int("n", 0, "stop after this many requests (with -flow: flows) in place of -duration")
+	method := flag.String("method", "", "with one URL: GET, or POST with -body, if not given")
+	body := flag.String("body", "", "with one URL: the text to send, or @file")
+	headers := load.Headers{}
+	flag.Var(headers, "H", "header for every request, as \"Name: value\"; can be repeated")
+	user := flag.String("user", "", "name:password to log in with (HTTP basic)")
+	data := flag.String("data", "", "with -flow: file with one JSON object a line; each user gets a line, and uses its fields as {{name}}")
+	warmUp := flag.Duration("warm-up", 0, "run this long before, without counting it")
+	expect := flag.String("expect", "", "exit with 1 unless this is met: p99<100ms,failed<1%,rate>500 (also p50, p90, p999, max, mean)")
+	ca := flag.String("cacert", "", "trust the certificates in this PEM file, not the system's")
+	cert := flag.String("cert", "", "PEM file with a certificate to show the server")
+	key := flag.String("key", "", "PEM file with the key of -cert, if not in the same file")
+	connectTo := flag.String("connect-to", "", "connect to this host:port, or unix:/path, whatever the URL says")
+	proxy := flag.String("proxy", "", "send through this proxy, as http://host:port")
+	redirects := flag.Int("redirects", 0, "follow this many redirects for each request")
+	noKeepAlive := flag.Bool("no-keep-alive", false, "open a new connection for each request (HTTP/1.1)")
 	engine := flag.String("engine", "auto", "fast, general, or auto: fast where it can be")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: loadpump [flags] http://host/path\n       loadpump [flags] -targets file\n       loadpump [flags] -flow file\n\n")
@@ -52,12 +68,65 @@ func main() {
 		os.Exit(2)
 	}
 	cfg := load.Config{Rate: *rate, Duration: int64(*duration), Timeout: int64(*timeout), Needle: []byte(*must),
-		Http2: *http2, Streams: *streams, Insecure: *insecure}
+		Http2: *http2, Streams: *streams, Insecure: *insecure, NoKeepAlive: *noKeepAlive, ConnectTo: *connectTo, Redirects: *redirects}
+	given := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if *data != "" {
+		if *flow == "" {
+			fail("-data is for -flow")
+		}
+		f, err := os.Open(*data)
+		if err != nil {
+			fail(err)
+		}
+		if err := load.ReadData(f, &cfg); err != nil {
+			fail(fmt.Errorf("%s: %w", *data, err))
+		}
+		f.Close()
+	}
 	if err := load.Input(*targets, *flow, flag.Args(), &cfg); err != nil {
 		fail(err)
 	}
 	if !(*rate >= 0) || *conns < 1 || *threads < 1 || *duration <= 0 || *timeout <= 0 || *streams < 1 {
 		fail("-conns, -threads, -streams, -timeout and -duration must be above 0, and -rate not below it")
+	}
+	if *method+*body != "" {
+		if flag.NArg() == 0 {
+			fail("-method and -body go with one URL; a -targets or -flow file has its own")
+		}
+		if err := cfg.SetBody(*method, *body); err != nil {
+			fail(err)
+		}
+	}
+	if *user != "" {
+		headers.SetUser(*user)
+	}
+	cfg.AddHeaders(headers)
+	if err := cfg.ReadCerts(*ca, *cert, *key); err != nil {
+		fail(err)
+	}
+	if *proxy != "" {
+		u, err := load.CheckURL(*proxy)
+		if err != nil {
+			fail(err)
+		}
+		if *connectTo != "" {
+			fail("give -proxy or -connect-to, not both")
+		}
+		cfg.Proxy = u
+	}
+	expected := []load.Expectation{}
+	if *expect != "" {
+		var err error
+		if expected, err = load.ParseExpect(*expect); err != nil {
+			fail(err)
+		}
+	}
+	if *noKeepAlive && *http2 {
+		fail("-no-keep-alive is for HTTP/1.1")
+	}
+	if *redirects < 0 || *warmUp < 0 {
+		fail("-redirects and -warm-up cannot be below 0")
 	}
 	if *streams > 1 && !*http2 {
 		fail("-streams needs -http2")
@@ -66,16 +135,24 @@ func main() {
 		fail("with -flow, give a step \"contains\" in place of -body-must-contain")
 	}
 	if *stages != "" {
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "duration" {
-				fail("-stages sets how long the run is; leave out -duration")
-			}
-		})
+		if given["duration"] || given["n"] {
+			fail("-stages sets how long the run is; leave out -duration and -n")
+		}
 		p, err := load.ParseStages(*stages, *rate)
 		if err != nil {
 			fail(err)
 		}
 		cfg.Plan, cfg.Rate, cfg.Duration = p, p.Peak(), p.Length()
+	}
+	if given["n"] {
+		if *number < 1 || given["duration"] {
+			fail("-n is a number above 0, in place of -duration")
+		}
+		if cfg.Rate > 0 {
+			cfg.Duration = int64(float64(*number) * 1e9 / cfg.Rate)
+		} else {
+			cfg.Requests, cfg.Duration = *number, 1<<62
+		}
 	}
 	if *limit != 0 {
 		if *limit < 0 || cfg.Rate == 0 || cfg.Flow != nil {
@@ -100,6 +177,16 @@ func main() {
 	case *engine == "general" || why != "":
 		run = general.Run
 	}
+	if *warmUp > 0 {
+		warm := cfg
+		warm.Duration, warm.Requests, warm.Live, warm.GiveUp = int64(*warmUp), 0, nil, nil
+		if warm.Plan != nil {
+			warm.Plan, warm.Rate = nil, cfg.Rate/10
+		}
+		if _, err := run(warm, *conns, *threads); err != nil {
+			fail(err)
+		}
+	}
 	s, err := run(cfg, *conns, *threads)
 	if err != nil {
 		fail(err)
@@ -108,7 +195,14 @@ func main() {
 		if err := json.NewEncoder(os.Stdout).Encode(s); err != nil {
 			os.Exit(1)
 		}
-		return
+	} else {
+		s.Print(os.Stdout, s.Seconds(&cfg))
 	}
-	s.Print(os.Stdout, float64(cfg.Duration)/1e9)
+	missed := s.Missed(expected, s.Seconds(&cfg))
+	for _, m := range missed {
+		fmt.Fprintln(os.Stderr, "loadpump:", m)
+	}
+	if len(missed) > 0 {
+		os.Exit(1)
+	}
 }
