@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"runtime"
 	"time"
 
 	"github.com/abdelaziz-mahdy/loadpump/internal/fast"
@@ -33,7 +32,7 @@ func main() {
 	conns := flag.Int("conns", 256, "connections (with -flow: users): all in use with -rate 0, otherwise the most to open")
 	duration := flag.Duration("duration", 10*time.Second, "how long to send")
 	timeout := flag.Duration("timeout", 60*time.Second, "give up on a reply after this long")
-	threads := flag.Int("threads", runtime.NumCPU(), "worker threads")
+	threads := flag.Int("threads", 0, "worker threads; 0 = as many as the rate needs, or one per processor")
 	must := flag.String("body-must-contain", "", "count 2xx replies without this text as failed")
 	asJSON := flag.Bool("json", false, "print the full result as JSON")
 	showLive := flag.Bool("live", false, "print a line a second while it runs")
@@ -87,8 +86,8 @@ func main() {
 	if err := load.Input(*targets, *flow, flag.Args(), &cfg); err != nil {
 		fail(err)
 	}
-	if !(*rate >= 0) || *conns < 1 || *threads < 1 || *duration <= 0 || *timeout <= 0 || *streams < 1 {
-		fail("-conns, -threads, -streams, -timeout and -duration must be above 0, and -rate not below it")
+	if !(*rate >= 0) || *conns < 1 || *threads < 0 || *duration <= 0 || *timeout <= 0 || *streams < 1 {
+		fail("-conns, -streams, -timeout and -duration must be above 0, and -rate and -threads not below it")
 	}
 	if *method+*body != "" {
 		if flag.NArg() == 0 {

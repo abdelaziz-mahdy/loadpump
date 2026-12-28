@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"maps"
+	"math"
 	"net"
 	"net/url"
 	"runtime"
@@ -120,12 +121,15 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 	if cfg.Requests > 0 {
 		conns = min(conns, cfg.Requests)
 	}
+	if workers == 0 {
+		workers = threads(cfg.Rate)
+	}
 	workers = max(1, min(workers, conns))
 	if cfg.tls == nil {
 		defer debug.SetGCPercent(debug.SetGCPercent(-1))
 		runtime.GOMAXPROCS(workers + 1)
 	} else {
-		runtime.GOMAXPROCS(2 * workers) // as many again for the handshakes
+		runtime.GOMAXPROCS(workers + runtime.NumCPU()) // the rest is for the handshakes
 	}
 	cfg.workers = workers
 	begin := time.Now()
@@ -161,6 +165,17 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 		}
 	}
 	return s, nil
+}
+
+// threads is how many a rate needs. Each looks for replies all the time, so
+// one too many costs processor time and makes no number better. One can send
+// over 100,000 requests a second, so this leaves it mostly idle.
+func threads(rate float64) int {
+	n := runtime.NumCPU()
+	if rate > 0 {
+		n = min(n, int(math.Ceil(rate/25_000)))
+	}
+	return n
 }
 
 func share(total, workers, id int) int {

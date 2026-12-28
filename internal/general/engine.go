@@ -84,6 +84,9 @@ type job struct {
 func (e *engine) now() int64 { return int64(time.Since(e.begin)) }
 
 func Run(cfg load.Config, conns, threads int) (load.Summary, error) {
+	if threads == 0 {
+		threads = runtime.NumCPU()
+	}
 	runtime.GOMAXPROCS(threads + 1)
 	e := &engine{Config: cfg, begin: time.Now(), start: int64(20 * time.Millisecond), tls: cfg.TLS("")}
 	e.end = e.start + cfg.Duration
