@@ -1,14 +1,14 @@
-//go:build linux
-
-// Command loadpump is an HTTP/1.1 load generator built to cost as little
-// processor time a request as it can, so the backend and not the tool sets
-// the result. Each thread has its own epoll and connections, requests are
-// built once up front, and replies are parsed only as far as the result needs.
+// Command loadpump is an HTTP load generator built to cost as little processor
+// time a request as it can, so the server and not the tool sets the result.
+//
+// It has two engines. The fast one (fast.go) speaks plain HTTP/1.1 to one host
+// over raw sockets. The general one (general.go) is Go's own HTTP client, and
+// does the rest: HTTPS, HTTP/2, several hosts, flows, and Windows.
 //
 // Two modes: -rate N sends on a fixed schedule whatever the replies do (open
-// loop); -rate 0 keeps -conns requests in flight (closed loop). Latency counts from when a request was due, so time
-// the tool spent behind its schedule is not hidden; send_lag_ms says how much
-// of it was that.
+// loop); -rate 0 keeps -conns requests in flight (closed loop). Latency counts
+// from when a request was due, so time the tool spent behind its schedule is
+// not hidden; send_lag_ms says how much of it was that.
 package main
 
 import (
@@ -22,12 +22,9 @@ import (
 	"net/url"
 	"os"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 )
 
@@ -38,38 +35,32 @@ type target struct {
 	Body   []byte              `json:"body"`
 }
 
-type perSecond struct {
-	S     int     `json:"s"`
-	N     int     `json:"n"`
-	OK    int     `json:"ok"`
-	P99Ms float64 `json:"p99_ms"`
-}
+type config struct {
+	rate     float64 // of all workers together, the highest with a plan; 0 = closed loop
+	plan     plan    // nil = the same rate throughout
+	duration int64
+	timeout  int64
+	needle   []byte
+	live     io.Writer // nil = off
 
-type summary struct {
-	Requests    int                `json:"requests"`
-	Unsent      int                `json:"unsent"` // due, but every connection was busy
-	Success     int                `json:"success"`
-	RPCFailed   int                `json:"rpc_failed"`
-	Codes       map[string]int     `json:"status_codes"`
-	Errors      map[string]int     `json:"errors"`
-	LatencyMs   map[string]float64 `json:"latency_ms"`
-	SendLagMs   map[string]float64 `json:"send_lag_ms"`
-	BytesIn     float64            `json:"bytes_in"`
-	BytesOut    float64            `json:"bytes_out"`
-	SpanS       float64            `json:"span_s"`
-	Connections int                `json:"connections"`
-	PerSecond   []perSecond        `json:"per_second"`
+	targets []target
+	flow    []*step // set = run these in order instead of targets
+
+	// The fast engine's.
+	addr    *net.TCPAddr
+	reqs    [][]byte
+	isGet   []bool
+	conns   int // this worker's: exact in a closed loop, the most in an open one
+	workers int
+
+	// The general engine's.
+	http2    bool
+	streams  int
+	insecure bool
 }
 
 // wire is a target as HTTP/1.1 bytes.
-func wire(t target) ([]byte, *url.URL, error) {
-	u, err := url.Parse(t.URL)
-	if err != nil {
-		return nil, nil, err
-	}
-	if u.Scheme != "http" {
-		return nil, nil, fmt.Errorf("%s: only http:// is supported", t.URL)
-	}
+func wire(t target, u *url.URL) []byte {
 	b := fmt.Appendf(nil, "%s %s HTTP/1.1\r\n", t.Method, u.RequestURI())
 	add := func(name, value string) {
 		for k := range t.Header {
@@ -94,191 +85,203 @@ func wire(t target) ([]byte, *url.URL, error) {
 			b = fmt.Appendf(b, "%s: %s\r\n", k, v)
 		}
 	}
-	return append(append(b, "\r\n"...), t.Body...), u, nil
+	return append(append(b, "\r\n"...), t.Body...)
 }
 
-func load(r io.Reader, cfg *config) error {
-	var host string
+// lines calls f with each line that is not blank.
+func lines(r io.Reader, f func(line []byte) error) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(nil, 16<<20)
-	for sc.Scan() {
+	n := 0
+	for i := 1; sc.Scan(); i++ {
 		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
 			continue
 		}
-		var t target
-		if err := json.Unmarshal(sc.Bytes(), &t); err != nil {
-			return err
+		n++
+		if err := f(sc.Bytes()); err != nil {
+			return fmt.Errorf("line %d: %w", i, err)
 		}
-		b, u, err := wire(t)
-		if err != nil {
-			return err
-		}
-		if host == "" {
-			host = u.Host
-		} else if host != u.Host {
-			return fmt.Errorf("targets name two hosts, %s and %s", host, u.Host)
-		}
-		cfg.reqs = append(cfg.reqs, b)
-		cfg.isGet = append(cfg.isGet, t.Method == "GET")
 	}
 	if err := sc.Err(); err != nil {
 		return err
 	}
-	if host == "" {
-		return fmt.Errorf("no targets")
+	if n == 0 {
+		return fmt.Errorf("no requests")
 	}
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		host = net.JoinHostPort(host, "80")
-	}
-	a, err := net.ResolveTCPAddr("tcp4", host)
-	if err != nil {
-		return err
-	}
-	cfg.addr = syscall.SockaddrInet4{Port: a.Port, Addr: [4]byte(a.IP.To4())}
 	return nil
 }
 
-func percentiles(h *hist) map[string]float64 {
-	ms := func(ns int64) float64 { return float64(ns) / 1e6 }
-	out := map[string]float64{"p50": ms(h.at(0.50)), "p90": ms(h.at(0.90)), "p99": ms(h.at(0.99)),
-		"p999": ms(h.at(0.999)), "max": ms(h.max), "mean": 0}
-	if h.n > 0 {
-		out["mean"] = h.sum / float64(h.n) / 1e6
+func checkURL(text string) (*url.URL, error) {
+	u, err := url.Parse(text)
+	if err != nil {
+		return nil, err
 	}
-	return out
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("%q: give a full http:// or https:// address", text)
+	}
+	return u, nil
 }
 
-func share(total, workers, id int) int {
-	n := total / workers
-	if id < total%workers {
-		n++
-	}
-	return n
+func load(r io.Reader, cfg *config) error {
+	return lines(r, func(line []byte) error {
+		var t target
+		if err := json.Unmarshal(line, &t); err != nil {
+			return err
+		}
+		if t.Method == "" {
+			t.Method = "GET"
+		}
+		if _, err := checkURL(t.URL); err != nil {
+			return err
+		}
+		cfg.targets = append(cfg.targets, t)
+		return nil
+	})
 }
 
-func attack(cfg config, conns, workers int) summary {
-	workers = max(1, min(workers, conns))
-	runtime.GOMAXPROCS(workers + 1)
-	cfg.workers = workers
-	begin := time.Now()
-	ws := make([]*worker, workers)
-	var wg sync.WaitGroup
-	for i := range ws {
-		c := cfg
-		c.conns = share(conns, workers, i)
-		ws[i] = &worker{config: &c, id: i, begin: begin, start: int64(20 * time.Millisecond)}
-		wg.Go(ws[i].run)
+// prepare gets the targets ready for the fast engine, or says why it cannot
+// send them.
+func prepare(cfg *config) (why string, err error) {
+	switch {
+	case noFast != "":
+		return noFast, nil
+	case cfg.flow != nil:
+		return "the fast engine does not run flows", nil
+	case cfg.http2:
+		return "the fast engine does not speak HTTP/2", nil
 	}
-	wg.Wait()
-
-	s := summary{Codes: map[string]int{}, Errors: map[string]int{}}
-	var lat, lag hist
-	var per []*second
-	var last int64
-	for _, w := range ws {
-		lat.merge(&w.lat)
-		lag.merge(&w.lag)
-		s.Requests += w.requests
-		s.Unsent += w.unsent
-		s.Success += w.success
-		s.RPCFailed += w.rpcFailed
-		s.BytesIn += float64(w.in)
-		s.BytesOut += float64(w.out)
-		s.Connections += len(w.conns)
-		last = max(last, w.last-w.start)
-		for code, n := range w.codes {
-			if n > 0 {
-				s.Codes[strconv.Itoa(code)] += n
-			}
+	var first *url.URL
+	for _, t := range cfg.targets {
+		u, err := checkURL(t.URL)
+		if err != nil {
+			return "", err
 		}
-		for e, n := range w.errs {
-			s.Errors[e] += n
+		if first == nil {
+			first = u
 		}
-		for i, x := range w.per {
-			for len(per) <= i {
-				per = append(per, &second{})
-			}
-			per[i].ok += x.ok
-			per[i].h.merge(&x.h)
+		if u.Scheme != "http" {
+			return "the fast engine does not speak HTTPS", nil
 		}
-	}
-	s.SpanS = float64(last) / 1e9
-	s.LatencyMs, s.SendLagMs = percentiles(&lat), percentiles(&lag)
-	for i, x := range per {
-		if x.h.n > 0 {
-			s.PerSecond = append(s.PerSecond, perSecond{i, int(x.h.n), int(x.ok), float64(x.h.at(0.99)) / 1e6})
+		if u.Host != first.Host {
+			return "the fast engine sends to one host only", nil
 		}
+		cfg.reqs = append(cfg.reqs, wire(t, u))
+		cfg.isGet = append(cfg.isGet, t.Method == "GET")
 	}
-	return s
-}
-
-func (s summary) print(w io.Writer, seconds float64) {
-	fmt.Fprintf(w, "requests    %d in %.1f s, %.0f a second\n", s.Requests, seconds, float64(s.Requests)/seconds)
-	fmt.Fprintf(w, "failed      %d\n", s.Requests-s.Success+s.RPCFailed)
-	if s.Unsent > 0 {
-		fmt.Fprintf(w, "unsent      %d (every connection was busy)\n", s.Unsent)
+	port := first.Port()
+	if port == "" {
+		port = "80"
 	}
-	l := s.LatencyMs
-	fmt.Fprintf(w, "latency ms  p50 %.2f  p90 %.2f  p99 %.2f  p99.9 %.2f  max %.2f\n", l["p50"], l["p90"], l["p99"], l["p999"], l["max"])
-	fmt.Fprintf(w, "status      %v\n", s.Codes)
-	for e, n := range s.Errors {
-		fmt.Fprintf(w, "error       %d x %s\n", n, e)
-	}
+	cfg.addr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(first.Hostname(), port))
+	return "", err
 }
 
 func main() {
 	targets := flag.String("targets", "", "file of requests to cycle through, one JSON object a line (vegeta's JSON format)")
-	rate := flag.Float64("rate", 0, "requests a second, sent on schedule whatever the replies do; 0 = as fast as the connections allow")
-	conns := flag.Int("conns", 256, "connections: all in use with -rate 0, otherwise the most to open")
+	flow := flag.String("flow", "", "file of steps each user goes through in order, one JSON object a line")
+	rate := flag.Float64("rate", 0, "requests (with -flow: flows) a second, sent on schedule whatever the replies do; 0 = as fast as the connections allow")
+	stages := flag.String("stages", "", "change the rate as it runs: 30s:1000,1m:1000,10s:0 climbs from -rate to 1000 a second, stays, and goes down")
+	conns := flag.Int("conns", 256, "connections (with -flow: users): all in use with -rate 0, otherwise the most to open")
 	duration := flag.Duration("duration", 10*time.Second, "how long to send")
 	timeout := flag.Duration("timeout", 60*time.Second, "give up on a reply after this long")
 	threads := flag.Int("threads", runtime.NumCPU(), "worker threads")
 	must := flag.String("body-must-contain", "", "count 2xx replies without this text as failed")
 	asJSON := flag.Bool("json", false, "print the full result as JSON")
+	showLive := flag.Bool("live", false, "print a line a second while it runs")
+	http2 := flag.Bool("http2", false, "speak HTTP/2, also to http:// addresses")
+	streams := flag.Int("streams", 1, "with -http2: requests at once on each connection")
+	insecure := flag.Bool("insecure", false, "accept any HTTPS certificate")
+	engine := flag.String("engine", "auto", "fast, general, or auto: fast where it can be")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: loadpump [flags] http://host/path\n       loadpump [flags] -targets file\n\n")
+		fmt.Fprintf(os.Stderr, "usage: loadpump [flags] http://host/path\n       loadpump [flags] -targets file\n       loadpump [flags] -flow file\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	cfg := config{rate: *rate, duration: int64(*duration), timeout: int64(*timeout), needle: []byte(*must)}
-	if err := input(*targets, flag.Args(), &cfg); err != nil {
+	fail := func(err any) {
 		fmt.Fprintln(os.Stderr, "loadpump:", err)
 		os.Exit(2)
 	}
-	if *rate < 0 || *conns < 1 || *threads < 1 || *duration <= 0 {
-		fmt.Fprintln(os.Stderr, "loadpump: -conns, -threads and -duration must be above 0, and -rate not below it")
-		os.Exit(2)
+	cfg := config{rate: *rate, duration: int64(*duration), timeout: int64(*timeout), needle: []byte(*must),
+		http2: *http2, streams: *streams, insecure: *insecure}
+	if err := input(*targets, *flow, flag.Args(), &cfg); err != nil {
+		fail(err)
 	}
-	// The run allocates next to nothing, and threads that sit in raw system
-	// calls would hold up a collection.
-	runtime.GC()
-	debug.SetGCPercent(-1)
-	s := attack(cfg, *conns, *threads)
+	if !(*rate >= 0) || *conns < 1 || *threads < 1 || *duration <= 0 || *timeout <= 0 || *streams < 1 {
+		fail("-conns, -threads, -streams, -timeout and -duration must be above 0, and -rate not below it")
+	}
+	if *streams > 1 && !*http2 {
+		fail("-streams needs -http2")
+	}
+	if cfg.flow != nil && *must != "" {
+		fail("with -flow, give a step \"contains\" in place of -body-must-contain")
+	}
+	if *stages != "" {
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "duration" {
+				fail("-stages sets how long the run is; leave out -duration")
+			}
+		})
+		p, err := parseStages(*stages, *rate)
+		if err != nil {
+			fail(err)
+		}
+		cfg.plan, cfg.rate, cfg.duration = p, p.peak(), p.length()
+	}
+	if *showLive {
+		cfg.live = os.Stderr
+	}
+	why, err := prepare(&cfg)
+	run := fast
+	switch {
+	case err != nil:
+		fail(err)
+	case *engine != "auto" && *engine != "fast" && *engine != "general":
+		fail("-engine is auto, fast or general")
+	case *engine == "fast" && why != "":
+		fail(why)
+	case *engine == "general" || why != "":
+		run = general
+	}
+	s := run(cfg, *conns, *threads)
 	if *asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(s); err != nil {
 			os.Exit(1)
 		}
 		return
 	}
-	s.print(os.Stdout, duration.Seconds())
+	s.print(os.Stdout, float64(cfg.duration)/1e9)
 }
 
-// input fills in the requests: a targets file, or one GET of a URL.
-func input(path string, args []string, cfg *config) error {
-	if (path == "") == (len(args) != 1) {
-		return fmt.Errorf("give one URL, or -targets (see -help); flags go before the URL")
+// input fills in the requests: a targets file, a flow, or one GET of a URL.
+func input(targets, flow string, args []string, cfg *config) error {
+	given := len(args)
+	for _, path := range []string{targets, flow} {
+		if path != "" {
+			given++
+		}
 	}
-	if path == "" {
-		b, err := json.Marshal(target{Method: "GET", URL: args[0]})
-		if err != nil {
+	if given != 1 {
+		return fmt.Errorf("give one URL, -targets or -flow (see -help); flags go before the URL")
+	}
+	if len(args) == 1 {
+		if _, err := checkURL(args[0]); err != nil {
 			return err
 		}
-		return load(bytes.NewReader(b), cfg)
+		cfg.targets = []target{{Method: "GET", URL: args[0]}}
+		return nil
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(targets + flow)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return load(f, cfg)
+	if flow != "" {
+		err = loadFlow(f, cfg)
+	} else {
+		err = load(f, cfg)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", f.Name(), err)
+	}
+	return nil
 }
