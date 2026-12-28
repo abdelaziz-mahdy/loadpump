@@ -101,6 +101,9 @@ func main() {
 		headers.SetUser(*user)
 	}
 	cfg.AddHeaders(headers)
+	if *key != "" && *cert == "" {
+		fail("-key goes with -cert")
+	}
 	if err := cfg.ReadCerts(*ca, *cert, *key); err != nil {
 		fail(err)
 	}
