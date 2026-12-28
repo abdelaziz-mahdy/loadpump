@@ -101,6 +101,7 @@ func secure(t *testing.T, h http.HandlerFunc) (srv *httptest.Server, conns *atom
 }
 
 func TestHTTPS(t *testing.T) {
+	exact(t)
 	for _, http2 := range []bool{false, true} {
 		t.Run(fmt.Sprintf("http2=%v", http2), func(t *testing.T) {
 			var wrong atomic.Int64
@@ -200,6 +201,7 @@ func TestStreams(t *testing.T) {
 }
 
 func TestPlainHTTP2(t *testing.T) {
+	exact(t)
 	var wrong atomic.Int64
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {

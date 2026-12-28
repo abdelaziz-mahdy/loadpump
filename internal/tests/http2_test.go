@@ -80,6 +80,7 @@ func TestHTTP2Trouble(t *testing.T) {
 // More at once than the server takes: they wait for their turn. Go's client
 // may send a few before it hears of the limit, and those fail.
 func TestHTTP2ServerLimit(t *testing.T) {
+	exact(t)
 	overTLS(t, func(t *testing.T, tls bool, run engineFunc) {
 		var now, most atomic.Int64
 		cfg := http2Config(t, tls, 8, func(http.ResponseWriter, *http.Request) {
