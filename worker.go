@@ -107,6 +107,7 @@ func (w *worker) run() {
 	}
 	sweep := w.start
 	over := false
+	n := 0 // how many connections had news at the last look
 	for {
 		now := w.now()
 		wait := nap
@@ -143,14 +144,19 @@ func (w *worker) run() {
 		}
 		// A failure is made up for here, not where it happened: if every new
 		// connection fails at once, sending from there would never return.
-		for n := w.owed; n > 0 && now < end; n-- {
+		for range w.owed {
+			if now >= end {
+				break
+			}
 			w.owed--
 			w.send(now)
 		}
-		if w.owed == 0 || now >= end {
-			sleep(min(wait, nap))
+		// Only nap when the last look found nothing: replies that come back
+		// faster than a nap would otherwise wait for the end of one.
+		if n == 0 && (w.owed == 0 || now >= end) {
+			sleep(wait)
 		}
-		n := w.poll(events)
+		n = w.poll(events)
 		for _, ev := range events[:n] {
 			w.event(int(ev.Fd), ev.Events)
 		}
