@@ -1,8 +1,8 @@
 // Command loadpump is an HTTP load generator built to cost as little processor
 // time a request as it can, so the server and not the tool sets the result.
 //
-// It has two engines. The fast one (fast.go) speaks HTTP/1.1 and HTTP/2 to one
-// host over raw sockets, with or without TLS. The general one (general.go) is
+// It has two engines. The fast one (internal/fast) speaks HTTP/1.1 and HTTP/2 to one
+// host over raw sockets, with or without TLS. The general one (internal/general) is
 // Go's own HTTP client, and does the rest: several hosts, flows, and Windows.
 //
 // Two modes: -rate N sends on a fixed schedule whatever the replies do (open
@@ -19,6 +19,10 @@ import (
 	"os"
 	"runtime"
 	"time"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/fast"
+	"github.com/abdelaziz-mahdy/loadpump/internal/general"
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
 )
 
 func main() {
@@ -47,9 +51,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "loadpump:", err)
 		os.Exit(2)
 	}
-	cfg := config{rate: *rate, duration: int64(*duration), timeout: int64(*timeout), needle: []byte(*must),
-		http2: *http2, streams: *streams, insecure: *insecure}
-	if err := input(*targets, *flow, flag.Args(), &cfg); err != nil {
+	cfg := load.Config{Rate: *rate, Duration: int64(*duration), Timeout: int64(*timeout), Needle: []byte(*must),
+		Http2: *http2, Streams: *streams, Insecure: *insecure}
+	if err := load.Input(*targets, *flow, flag.Args(), &cfg); err != nil {
 		fail(err)
 	}
 	if !(*rate >= 0) || *conns < 1 || *threads < 1 || *duration <= 0 || *timeout <= 0 || *streams < 1 {
@@ -58,7 +62,7 @@ func main() {
 	if *streams > 1 && !*http2 {
 		fail("-streams needs -http2")
 	}
-	if cfg.flow != nil && *must != "" {
+	if cfg.Flow != nil && *must != "" {
 		fail("with -flow, give a step \"contains\" in place of -body-must-contain")
 	}
 	if *stages != "" {
@@ -67,34 +71,34 @@ func main() {
 				fail("-stages sets how long the run is; leave out -duration")
 			}
 		})
-		p, err := parseStages(*stages, *rate)
+		p, err := load.ParseStages(*stages, *rate)
 		if err != nil {
 			fail(err)
 		}
-		cfg.plan, cfg.rate, cfg.duration = p, p.peak(), p.length()
+		cfg.Plan, cfg.Rate, cfg.Duration = p, p.Peak(), p.Length()
 	}
 	if *limit != 0 {
-		if *limit < 0 || cfg.rate == 0 || cfg.flow != nil {
+		if *limit < 0 || cfg.Rate == 0 || cfg.Flow != nil {
 			fail("-give-up-over is a time above 0, and needs -rate or -stages, without -flow")
 		}
-		planned := cfg.rate * float64(cfg.duration) / 1e9
-		if n := len(cfg.plan); n > 0 {
-			planned = cfg.plan[n-1].first + cfg.plan[n-1].requests()
+		planned := cfg.Rate * float64(cfg.Duration) / 1e9
+		if n := len(cfg.Plan); n > 0 {
+			planned = cfg.Plan[n-1].First + cfg.Plan[n-1].Requests()
 		}
-		cfg.giveUp = &giveUp{limit: int64(*limit), allowed: int64(math.Ceil(planned / 100))}
+		cfg.GiveUp = &load.GiveUp{Limit: int64(*limit), Allowed: int64(math.Ceil(planned / 100))}
 	}
 	if *showLive {
-		cfg.live = os.Stderr
+		cfg.Live = os.Stderr
 	}
-	why := cannot(cfg)
-	run := fast
+	why := fast.Cannot(cfg)
+	run := fast.Run
 	switch {
 	case *engine != "auto" && *engine != "fast" && *engine != "general":
 		fail("-engine is auto, fast or general")
 	case *engine == "fast" && why != "":
 		fail(why)
 	case *engine == "general" || why != "":
-		run = general
+		run = general.Run
 	}
 	s, err := run(cfg, *conns, *threads)
 	if err != nil {
@@ -106,5 +110,5 @@ func main() {
 		}
 		return
 	}
-	s.print(os.Stdout, float64(cfg.duration)/1e9)
+	s.Print(os.Stdout, float64(cfg.Duration)/1e9)
 }

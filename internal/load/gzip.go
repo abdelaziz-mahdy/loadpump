@@ -1,4 +1,4 @@
-package main
+package load
 
 import (
 	"bytes"
@@ -6,8 +6,8 @@ import (
 	"io"
 )
 
-// plain is the body as the app meant it: unpacked when it is gzip.
-func plain(b []byte) []byte {
+// Plain is the body as the app meant it: unpacked when it is gzip.
+func Plain(b []byte) []byte {
 	if len(b) < 2 || b[0] != 0x1f || b[1] != 0x8b {
 		return b
 	}

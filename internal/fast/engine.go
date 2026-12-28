@@ -1,6 +1,8 @@
 //go:build linux || darwin
 
-package main
+// Package fast is the engine that costs least. It sends HTTP/1.1 and HTTP/2 to
+// one host, on Linux and macOS.
+package fast
 
 import (
 	"bytes"
@@ -12,6 +14,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
+	"github.com/abdelaziz-mahdy/loadpump/internal/pause"
 )
 
 const (
@@ -35,11 +40,11 @@ type conn struct {
 	sock  *sock     // under tls
 }
 
-const noFast = ""
+const Missing = ""
 
 // setup is a config made ready to send.
 type setup struct {
-	config
+	load.Config
 	addr    *net.TCPAddr
 	tls     *tls.Config // nil = plain HTTP
 	reqs    [][]byte
@@ -49,18 +54,18 @@ type setup struct {
 	workers int
 }
 
-func prepare(cfg config) (*setup, error) {
-	s := &setup{config: cfg}
+func prepare(cfg load.Config) (*setup, error) {
+	s := &setup{Config: cfg}
 	var first *url.URL
-	for _, t := range cfg.targets {
-		u, err := checkURL(t.URL)
+	for _, t := range cfg.Targets {
+		u, err := load.CheckURL(t.URL)
 		if err != nil {
 			return nil, err
 		}
 		if first == nil {
 			first = u
 		}
-		if cfg.http2 {
+		if cfg.Http2 {
 			s.reqs2 = append(s.reqs2, wire2(t, u))
 		} else {
 			s.reqs = append(s.reqs, wire(t, u))
@@ -76,10 +81,10 @@ func prepare(cfg config) (*setup, error) {
 	}
 	if first.Scheme == "https" {
 		proto := "http/1.1"
-		if cfg.http2 {
+		if cfg.Http2 {
 			proto = "h2"
 		}
-		s.tls = &tls.Config{ServerName: first.Hostname(), InsecureSkipVerify: cfg.insecure,
+		s.tls = &tls.Config{ServerName: first.Hostname(), InsecureSkipVerify: cfg.Insecure,
 			DynamicRecordSizingDisabled: true, NextProtos: []string{proto}, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
 	}
 	var err error
@@ -87,13 +92,13 @@ func prepare(cfg config) (*setup, error) {
 	return s, err
 }
 
-// fast is the engine for one host. Each thread has its own
+// Run is the engine for one host. Each thread has its own
 // poller and connections, requests are built once up front, and replies are
 // parsed only as far as the result needs.
-func fast(config config, conns, workers int) (summary, error) {
+func Run(config load.Config, conns, workers int) (load.Summary, error) {
 	cfg, err := prepare(config)
 	if err != nil {
-		return summary{}, err
+		return load.Summary{}, err
 	}
 	// The run allocates next to nothing, and threads that sit in raw system
 	// calls would hold up a collection.
@@ -108,30 +113,30 @@ func fast(config config, conns, workers int) (summary, error) {
 	cfg.workers = workers
 	begin := time.Now()
 	ws := make([]*worker, workers)
-	all := make([]*stats, workers)
-	var l *live
-	if cfg.live != nil {
-		l = watch(cfg.live, workers, cfg.rate, nil)
-		defer l.finish()
+	all := make([]*load.Stats, workers)
+	var l *load.Live
+	if cfg.Live != nil {
+		l = load.Watch(cfg.Live, workers, cfg.Rate, nil)
+		defer l.Finish()
 	}
 	var wg sync.WaitGroup
 	for i := range ws {
 		c := *cfg
-		c.conns = share(conns, workers, i) * cfg.streams
+		c.conns = share(conns, workers, i) * cfg.Streams
 		ws[i] = &worker{setup: &c, id: i, begin: begin}
-		all[i] = &ws[i].stats
-		all[i].start = int64(20 * time.Millisecond)
+		all[i] = &ws[i].Stats
+		all[i].Start = int64(20 * time.Millisecond)
 		if l != nil {
-			ws[i].view = l.views[i]
+			ws[i].view = l.Views[i]
 		}
 		wg.Go(ws[i].run)
 	}
 	wg.Wait()
-	s := summarize(all)
+	s := load.Summarize(all)
 	s.Engine = "fast"
-	s.stopped(cfg.giveUp, all[0].start)
+	s.Stopped(cfg.GiveUp, all[0].Start)
 	for _, w := range ws {
-		if cfg.http2 {
+		if cfg.Http2 {
 			s.Connections += len(w.h2.home)
 		} else {
 			s.Connections += len(w.conns)
@@ -164,12 +169,12 @@ func sockaddr(a *net.TCPAddr) (syscall.Sockaddr, int) {
 // share nothing while the load runs.
 type worker struct {
 	*setup
-	stats
+	load.Stats
 	poller
 	to     syscall.Sockaddr
 	family int
-	view   *view // for -live
-	had    seen  // by -give-up-over
+	view   *load.View // for -live
+	had    load.Seen  // by -give-up-over
 	shaken shaken
 	h2     h2
 	id     int
@@ -187,28 +192,28 @@ func (w *worker) now() int64 { return int64(time.Since(w.begin)) }
 func (w *worker) run() {
 	runtime.LockOSThread()
 	w.buf = make([]byte, 256<<10)
-	w.errs = map[string]int{}
+	w.Errs = map[string]int{}
 	if err := w.open(); err != nil {
 		panic(err)
 	}
 	w.to, w.family = sockaddr(w.addr)
 	w.h2.hello = h2Hello()
-	end := w.start + w.duration
-	if w.rate == 0 {
-		for w.now() < w.start {
+	end := w.Start + w.Duration
+	if w.Rate == 0 {
+		for w.now() < w.Start {
 			time.Sleep(time.Millisecond)
 		}
 		for range w.setup.conns {
 			w.send(w.now())
 		}
 	}
-	sweep := w.start
+	sweep := w.Start
 	over := false
 	n := 0 // how many connections had news at the last look
 	for {
 		now := w.now()
 		wait := nap
-		if w.rate > 0 && !over {
+		if w.Rate > 0 && !over {
 			// The pass that finds the time up still sends what came due
 			// since the last one, on whatever connections are left.
 			over = now >= end
@@ -228,23 +233,23 @@ func (w *worker) run() {
 				w.send(due)
 			}
 		}
-		if now >= end && w.busy == 0 && (over || w.rate == 0) {
+		if now >= end && w.busy == 0 && (over || w.Rate == 0) {
 			break
 		}
 		if now-sweep > int64(100*time.Millisecond) {
 			sweep = now
 			if w.view != nil {
-				w.view.put(&w.stats)
+				w.view.Put(&w.Stats)
 			}
-			if w.giveUp.check(&w.stats, &w.had, now) && now < end {
+			if w.GiveUp.Check(&w.Stats, &w.had, now) && now < end {
 				end, over = now, true
 			}
-			if w.http2 {
+			if w.Http2 {
 				w.h2Sweep(now)
 			}
 			for i, c := range w.conns {
-				if (c.state == waiting || c.state == connecting) && now-c.sent > w.timeout {
-					if w.http2 {
+				if (c.state == waiting || c.state == connecting) && now-c.sent > w.Timeout {
+					if w.Http2 {
 						w.h2Cancel(i)
 					}
 					w.fail(i, "timeout")
@@ -260,29 +265,29 @@ func (w *worker) run() {
 			w.owed--
 			w.send(now)
 		}
-		if w.http2 {
+		if w.Http2 {
 			w.h2Flush()
 		}
 		// Only nap when the last look found nothing: replies that come back
 		// faster than a nap would otherwise wait for the end of one.
 		if n == 0 && (w.owed == 0 || now >= end) {
-			pause(wait)
+			pause.For(wait)
 		}
 		if w.tls != nil && w.shaken.n.Load() > 0 {
 			w.pickUp()
 		}
 		n = w.look()
 		for k := range n {
-			if i := w.poller.conn(k); w.http2 {
+			if i := w.poller.conn(k); w.Http2 {
 				w.h2Event(i)
 			} else {
 				w.event(i)
 			}
 		}
 	}
-	for w.rate > 0 && w.due(w.next) < end {
+	for w.Rate > 0 && w.due(w.next) < end {
 		w.next++
-		w.unsent++
+		w.Unsent++
 	}
 	for _, l := range w.h2.links {
 		if l != nil && l.fd >= 0 && l.state != shaking {
@@ -290,7 +295,7 @@ func (w *worker) run() {
 		}
 	}
 	for _, c := range w.conns {
-		if c.state != closed && !w.http2 {
+		if c.state != closed && !w.Http2 {
 			syscall.Close(c.fd)
 		}
 	}
@@ -301,10 +306,10 @@ func (w *worker) run() {
 // turns, so together they send at an even rate.
 func (w *worker) due(i int) int64 {
 	n := float64(i*w.workers + w.id)
-	if w.plan != nil {
-		return w.start + w.plan.at(n)
+	if w.Plan != nil {
+		return w.Start + w.Plan.At(n)
 	}
-	return w.start + int64(n*1e9/w.rate)
+	return w.Start + int64(n*1e9/w.Rate)
 }
 
 // nap is the longest a thread sleeps before it looks for replies again.
@@ -334,12 +339,12 @@ func (w *worker) send(due int64) {
 		}
 		if i < 0 {
 			i = len(w.conns)
-			w.conns = append(w.conns, &conn{state: closed, r: reply{keep: len(w.needle) > 0}})
+			w.conns = append(w.conns, &conn{state: closed, r: reply{keep: len(w.Needle) > 0}})
 		}
 	}
 	c := w.conns[i]
 	c.req, c.due, c.sent, c.retry = req, due, w.now(), false
-	if w.http2 {
+	if w.Http2 {
 		w.h2Send(i)
 	} else if c.state == idle {
 		w.write(i)
@@ -385,7 +390,7 @@ func (w *worker) write(i int) {
 		// One small request a connection never fills an empty send buffer.
 		w.fail(i, "short write")
 	} else {
-		w.out += int64(n)
+		w.Out += int64(n)
 	}
 }
 
@@ -464,7 +469,7 @@ func (w *worker) lost(i int, why string) {
 
 func (w *worker) drop(i int) {
 	c := w.conns[i]
-	if w.http2 {
+	if w.Http2 {
 		w.h2Forget(i)
 		c.state = closed
 	} else if c.state != closed {
@@ -478,10 +483,10 @@ func (w *worker) drop(i int) {
 func (w *worker) fail(i int, why string) {
 	c := w.conns[i]
 	w.drop(i)
-	w.errs[why]++
+	w.Errs[why]++
 	c.r.code = 0
 	w.record(c, false)
-	if w.rate == 0 {
+	if w.Rate == 0 {
 		w.owed++
 	}
 }
@@ -490,13 +495,13 @@ func (w *worker) finish(i int) {
 	c := w.conns[i]
 	c.used = true
 	ok := c.r.code >= 200 && c.r.code < 400
-	if ok && len(w.needle) > 0 && c.r.code < 300 && !bytes.Contains(plain(c.r.body), w.needle) {
-		w.rpcFailed++
+	if ok && len(w.Needle) > 0 && c.r.code < 300 && !bytes.Contains(load.Plain(c.r.body), w.Needle) {
+		w.RpcFailed++
 	}
 	if c.tls != nil {
 		w.wireBytes(c)
-	} else if !w.http2 {
-		w.in += c.r.size
+	} else if !w.Http2 {
+		w.In += c.r.size
 	}
 	w.record(c, ok)
 	if c.r.close {
@@ -505,8 +510,8 @@ func (w *worker) finish(i int) {
 		c.state = idle
 		w.free = append(w.free, i)
 	}
-	if w.rate == 0 {
-		if now := w.now(); now < w.start+w.duration {
+	if w.Rate == 0 {
+		if now := w.now(); now < w.Start+w.Duration {
 			w.send(now)
 		}
 	}
@@ -515,12 +520,12 @@ func (w *worker) finish(i int) {
 // wireBytes counts what c sent and got since the last call, over TLS.
 func (w *worker) wireBytes(c *conn) {
 	if c.sock != nil {
-		w.in, w.out = w.in+c.sock.in, w.out+c.sock.out
+		w.In, w.Out = w.In+c.sock.in, w.Out+c.sock.out
 		c.sock.in, c.sock.out = 0, 0
 	}
 }
 
 func (w *worker) record(c *conn, ok bool) {
 	w.busy--
-	w.stats.record(c.due, c.sent, w.now(), c.r.code, ok)
+	w.Stats.Record(c.due, c.sent, w.now(), c.r.code, ok)
 }

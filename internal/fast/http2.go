@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package fast
 
 import (
 	"context"
@@ -72,7 +72,7 @@ func (w *worker) h2Send(i int) {
 		w.h2.onLink = append(w.h2.onLink, nil)
 		w.h2.streams = append(w.h2.streams, 0)
 	}
-	k := i / w.streams
+	k := i / w.Streams
 	for len(w.h2.home) <= k {
 		w.h2.home = append(w.h2.home, nil)
 	}
@@ -101,7 +101,7 @@ func (w *worker) h2Mark(l *link) {
 // requests at once it takes, that is 100: the standard asks for no less.
 func (w *worker) h2Dial() *link {
 	size := 16
-	for size < 2*w.streams {
+	for size < 2*w.Streams {
 		size *= 2
 	}
 	l := &link{next: 1, slots: make([]slot, size), most: 100, window: defaultWindow, each: defaultWindow,
@@ -168,7 +168,7 @@ func (w *worker) h2Write(l *link) error {
 		if err := l.sock.flush(); err != nil {
 			return err
 		}
-		w.out += l.sock.out
+		w.Out += l.sock.out
 		l.sock.out = 0
 		if len(l.sock.rest) > 0 {
 			w.h2Mark(l)
@@ -184,7 +184,7 @@ func (w *worker) h2Write(l *link) error {
 	} else if e != 0 {
 		return e
 	}
-	w.out += int64(n)
+	w.Out += int64(n)
 	if l.out = l.out[:copy(l.out, l.out[n:])]; len(l.out) > 0 {
 		w.h2Mark(l)
 	}
@@ -255,7 +255,7 @@ func (w *worker) h2Forget(i int) {
 // h2Sweep gives up on links that do not come up.
 func (w *worker) h2Sweep(now int64) {
 	for _, l := range w.h2.links {
-		if l != nil && l.state == connecting && now-l.since > w.timeout {
+		if l != nil && l.state == connecting && now-l.since > w.Timeout {
 			w.h2Gone(l, "timeout")
 		}
 	}
@@ -343,7 +343,7 @@ func (w *worker) h2Gone(l *link, why string) {
 
 func (w *worker) h2Shake(l *link) {
 	l.state = shaking
-	l.sock = &sock{fd: l.fd, shaking: true, hold: true, deadline: w.begin.Add(time.Duration(l.since + w.timeout))}
+	l.sock = &sock{fd: l.fd, shaking: true, hold: true, deadline: w.begin.Add(time.Duration(l.since + w.Timeout))}
 	l.tls = tls.Client(l.sock, w.tls)
 	go func() {
 		err := l.tls.HandshakeContext(context.Background())
@@ -393,7 +393,7 @@ func (w *worker) h2Event(id int) {
 			var err error
 			if l.tls != nil {
 				n, err = l.tls.Read(w.buf)
-				w.in += l.sock.in
+				w.In += l.sock.in
 				l.sock.in = 0
 			} else {
 				var e syscall.Errno
@@ -404,7 +404,7 @@ func (w *worker) h2Event(id int) {
 				} else if n == 0 {
 					err = io.EOF
 				}
-				w.in += int64(n)
+				w.In += int64(n)
 			}
 			if n > 0 {
 				if why := w.h2Feed(l, w.buf[:n]); why != "" {

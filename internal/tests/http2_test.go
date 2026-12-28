@@ -1,4 +1,4 @@
-package main
+package tests
 
 import (
 	"fmt"
@@ -9,61 +9,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
 )
 
-func TestHTTP2Status(t *testing.T) {
-	for text, want := range map[string]int{
-		"\x88":                   200,
-		"\x8d rest":              404,
-		"\x20\x88":               200, // after a table size
-		"\x3f\xe1\x1f\x88":       200,
-		"\x08\x03201":            201,
-		"\x48\x03429":            429,
-		"\x18\x03503":            503,
-		"\x48\x82\x10\x03":       201, // Huffman, as nginx and Go send it
-		"\x48\x82\x64\x02":       302,
-		"\x48\x83\x6d\xd6\xff":   575,
-		"\x48\x81\x10":           0, // not three digits
-		"\x00\x07:status\x03418": 418,
-		"\x08\x0320":             0,
-		"\x08\x03abc":            0,
-		"\xbe":                   0, // in a table that must be empty
-		"\x00\x04date\x01x":      0,
-		"":                       0,
-		"\x3f\xff":               0,
-	} {
-		if got, err := h2Status([]byte(text)); got != want || (err == nil) != (want != 0) {
-			t.Errorf("%q: %d %v, want %d", text, got, err, want)
-		}
-	}
-	for code := 100; code < 1000; code++ { // every digit in every place
-		if got, err := h2Status(huffman(code)); got != code || err != nil {
-			t.Fatalf("%d read as %d, %v", code, got, err)
-		}
-	}
-}
-
-func huffman(code int) []byte {
-	bits, n := uint32(0), 0
-	for _, d := range []int{code / 100, code / 10 % 10, code % 10} {
-		if d <= 2 {
-			bits, n = bits<<5|uint32(d), n+5
-		} else {
-			bits, n = bits<<6|uint32(d+22), n+6
-		}
-	}
-	for n%8 != 0 {
-		bits, n = bits<<1|1, n+1
-	}
-	b := []byte{0x48, byte(0x80 | n/8)}
-	for n -= 8; n >= 0; n -= 8 {
-		b = append(b, byte(bits>>n))
-	}
-	return b
-}
-
 // http2Config is a config for h on a server that speaks HTTP/2, over TLS or not.
-func http2Config(t *testing.T, tls bool, streams int, h http.HandlerFunc, targets ...target) config {
+func http2Config(t *testing.T, tls bool, streams int, h http.HandlerFunc, targets ...load.Target) load.Config {
 	srv := httptest.NewUnstartedServer(h)
 	srv.Config.ErrorLog = quiet
 	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: streams}
@@ -76,10 +27,10 @@ func http2Config(t *testing.T, tls bool, streams int, h http.HandlerFunc, target
 		srv.Start()
 	}
 	t.Cleanup(srv.Close)
-	cfg := config{http2: true, streams: 1, insecure: true, duration: int64(time.Second), timeout: int64(5 * time.Second)}
+	cfg := load.Config{Http2: true, Streams: 1, Insecure: true, Duration: int64(time.Second), Timeout: int64(5 * time.Second)}
 	for _, x := range targets {
 		x.URL = srv.URL + x.URL
-		cfg.targets = append(cfg.targets, x)
+		cfg.Targets = append(cfg.Targets, x)
 	}
 	return cfg
 }
@@ -118,8 +69,8 @@ func TestHTTP2Trouble(t *testing.T) {
 				time.Sleep(30 * time.Millisecond)
 				fmt.Fprint(w, "good")
 			}
-		}, target{Method: "POST", URL: "/"})
-		cfg.rate, cfg.needle, cfg.streams = 500, []byte("good"), 5
+		}, load.Target{Method: "POST", URL: "/"})
+		cfg.Rate, cfg.Needle, cfg.Streams = 500, []byte("good"), 5
 		if s := run(cfg, 10, 2); s.Requests != 500 || s.Success != 400 || s.RPCFailed != 0 || s.Codes["0"] != 100 {
 			t.Fatalf("%+v", s)
 		}
@@ -137,8 +88,8 @@ func TestHTTP2ServerLimit(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 			now.Add(-1)
-		}, target{Method: "GET", URL: "/"})
-		cfg.streams = 40
+		}, load.Target{Method: "GET", URL: "/"})
+		cfg.Streams = 40
 		s := run(cfg, 1, 1)
 		if s.Success < 500 || s.Requests-s.Success > 5 || int(most.Load()) > 8*s.Connections || s.Engine == "fast" && s.Connections != 1 {
 			t.Fatalf("at once %d, %+v", most.Load(), s)
@@ -157,9 +108,9 @@ func TestHTTP2Bodies(t *testing.T) {
 				r.ContentLength != int64(len(body)) || r.URL.RawQuery != "a=b%20c" || len(r.Header["X-Two"]) != 2 {
 				wrong.Add(1)
 			}
-		}, target{Method: "PUT", URL: "/x?a=b%20c", Body: []byte(body), Header: map[string][]string{
+		}, load.Target{Method: "PUT", URL: "/x?a=b%20c", Body: []byte(body), Header: map[string][]string{
 			"X-Long": {long}, "Host": {"other"}, "User-Agent": {"me"}, "X-Two": {"1", "2"}, "Connection": {"keep-alive"}}})
-		cfg.rate, cfg.streams = 200, 10
+		cfg.Rate, cfg.Streams = 200, 10
 		if s := run(cfg, 2, 1); s.Success != 200 || wrong.Load() != 0 || s.BytesOut < 200*60_000 {
 			t.Fatalf("wrong %d, %+v", wrong.Load(), s)
 		}
@@ -174,8 +125,8 @@ func TestHTTP2Timeout(t *testing.T) {
 			if n.Add(1)%10 == 0 {
 				<-r.Context().Done() // until the client cancels
 			}
-		}, target{Method: "GET", URL: "/"})
-		cfg.rate, cfg.streams, cfg.timeout = 200, 50, int64(300*time.Millisecond)
+		}, load.Target{Method: "GET", URL: "/"})
+		cfg.Rate, cfg.Streams, cfg.Timeout = 200, 50, int64(300*time.Millisecond)
 		s := run(cfg, 1, 1)
 		if s.Requests != 200 || s.Success != 180 || s.Errors["timeout"] != 20 || s.Connections != 1 {
 			t.Fatalf("%+v", s)

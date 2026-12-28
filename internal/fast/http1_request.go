@@ -1,4 +1,4 @@
-package main
+package fast
 
 import (
 	"fmt"
@@ -6,10 +6,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
 )
 
 // wire is a target as HTTP/1.1 bytes.
-func wire(t target, u *url.URL) []byte {
+func wire(t load.Target, u *url.URL) []byte {
 	b := fmt.Appendf(nil, "%s %s HTTP/1.1\r\n", t.Method, u.RequestURI())
 	add := func(name, value string) {
 		for k := range t.Header {

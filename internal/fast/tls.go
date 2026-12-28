@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package fast
 
 import (
 	"context"
@@ -120,7 +120,7 @@ type handshake struct {
 func (w *worker) shake(i int) {
 	c := w.conns[i]
 	c.state = shaking
-	c.sock = &sock{fd: c.fd, shaking: true, deadline: w.begin.Add(time.Duration(c.sent + w.timeout))}
+	c.sock = &sock{fd: c.fd, shaking: true, deadline: w.begin.Add(time.Duration(c.sent + w.Timeout))}
 	c.tls = tls.Client(c.sock, w.tls)
 	go func() {
 		w.shaken.add(handshake{i, c.tls.HandshakeContext(context.Background())})
@@ -135,7 +135,7 @@ func (w *worker) pickUp() {
 	w.shaken.n.Store(0)
 	w.shaken.mu.Unlock()
 	for _, h := range list {
-		if w.http2 {
+		if w.Http2 {
 			w.h2Shaken(h)
 			continue
 		}

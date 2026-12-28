@@ -1,4 +1,4 @@
-package main
+package load
 
 import (
 	"fmt"
@@ -8,37 +8,37 @@ import (
 	"time"
 )
 
-// view is a copy of one thread's counts that -live may read while the thread
+// View is a copy of one thread's counts that -live may read while the thread
 // goes on counting. Without -live there are none.
-type view struct {
+type View struct {
 	mu               sync.Mutex
-	lat              hist
+	lat              Hist
 	requests, failed int
 }
 
-func (v *view) put(s *stats) {
+func (v *View) Put(s *Stats) {
 	v.mu.Lock()
 	v.lat, v.requests, v.failed = s.lat, s.requests, s.failed()
 	v.mu.Unlock()
 }
 
-type live struct {
+type Live struct {
 	out   io.Writer
-	views []*view
+	Views []*View
 	stop  chan struct{}
 	done  chan struct{}
 }
 
-// watch prints a line a second until finish. The bar is the rate, against
+// Watch prints a line a second until finish. The bar is the rate, against
 // peak or the most seen. refresh, if any, runs before each look.
-func watch(out io.Writer, n int, peak float64, refresh func(views []*view)) *live {
-	l := &live{out: out, stop: make(chan struct{}), done: make(chan struct{})}
+func Watch(out io.Writer, n int, peak float64, refresh func(views []*View)) *Live {
+	l := &Live{out: out, stop: make(chan struct{}), done: make(chan struct{})}
 	for range n {
-		l.views = append(l.views, &view{})
+		l.Views = append(l.Views, &View{})
 	}
 	go func() {
 		defer close(l.done)
-		var before hist
+		var before Hist
 		var failed int
 		fmt.Fprintf(out, "%6s %10s %9s %9s %8s\n", "time", "replies/s", "p50 ms", "p99 ms", "failed")
 		tick := time.NewTicker(time.Second)
@@ -50,22 +50,22 @@ func watch(out io.Writer, n int, peak float64, refresh func(views []*view)) *liv
 			case <-tick.C:
 			}
 			if refresh != nil {
-				refresh(l.views)
+				refresh(l.Views)
 			}
-			var sum hist
+			var sum Hist
 			bad := 0
-			for _, v := range l.views {
+			for _, v := range l.Views {
 				v.mu.Lock()
-				sum.merge(&v.lat)
+				sum.Merge(&v.lat)
 				bad += v.failed
 				v.mu.Unlock()
 			}
 			delta := sum
-			delta.n -= before.n
+			delta.N -= before.N
 			for i := range delta.count {
 				delta.count[i] -= before.count[i]
 			}
-			rate := float64(delta.n)
+			rate := float64(delta.N)
 			peak = max(peak, rate, 1)
 			fmt.Fprintf(out, "%5ds %10.0f %9.2f %9.2f %8d  %s\n", s, rate, float64(delta.at(0.5))/1e6,
 				float64(delta.at(0.99))/1e6, bad-failed, strings.Repeat("█", int(rate/peak*30+0.5)))
@@ -75,7 +75,7 @@ func watch(out io.Writer, n int, peak float64, refresh func(views []*view)) *liv
 	return l
 }
 
-func (l *live) finish() {
+func (l *Live) Finish() {
 	close(l.stop)
 	<-l.done
 }

@@ -1,4 +1,4 @@
-package main
+package fast
 
 import (
 	"encoding/binary"
@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
 )
 
 // The parts of HTTP/2 (RFC 9113) and its header compression (RFC 7541) that a
@@ -85,7 +87,7 @@ func hpackField(b []byte, name, value string) []byte {
 }
 
 // wire2 is a target as HTTP/2 frames.
-func wire2(t target, u *url.URL) *h2Request {
+func wire2(t load.Target, u *url.URL) *h2Request {
 	host, agent := u.Host, "loadpump"
 	var rest []byte
 	names := make([]string, 0, len(t.Header))

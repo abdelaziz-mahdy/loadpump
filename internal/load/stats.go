@@ -1,4 +1,4 @@
-package main
+package load
 
 import (
 	"fmt"
@@ -9,44 +9,44 @@ import (
 
 type second struct {
 	ok uint32
-	h  hist
+	h  Hist
 }
 
-// stats is what one thread counts. Threads share nothing while the load runs.
-type stats struct {
-	start     int64
-	lat, lag  hist // from when it was due; and how late it was sent
+// Stats is what one thread counts. Threads share nothing while the load runs.
+type Stats struct {
+	Start     int64
+	lat, lag  Hist // from when it was due; and how late it was sent
 	per       []*second
 	codes     [600]int
-	errs      map[string]int
+	Errs      map[string]int
 	requests  int
 	success   int
-	rpcFailed int
-	in, out   int64
+	RpcFailed int
+	In, Out   int64
 	last      int64
-	unsent    int
+	Unsent    int
 }
 
-func (s *stats) record(due, sent, now int64, code int, ok bool) {
+func (s *Stats) Record(due, sent, now int64, code int, ok bool) {
 	s.requests++
 	s.codes[min(code, 599)]++
 	if ok {
 		s.success++
 	}
 	s.last = max(s.last, now)
-	s.lat.add(now - due)
-	s.lag.add(sent - due)
-	i := int((due - s.start) / int64(time.Second))
+	s.lat.Add(now - due)
+	s.lag.Add(sent - due)
+	i := int((due - s.Start) / int64(time.Second))
 	for len(s.per) <= i {
 		s.per = append(s.per, &second{})
 	}
-	s.per[i].h.add(now - due)
+	s.per[i].h.Add(now - due)
 	if ok {
 		s.per[i].ok++
 	}
 }
 
-func (s *stats) failed() int { return s.requests - s.success + s.rpcFailed }
+func (s *Stats) failed() int { return s.requests - s.success + s.RpcFailed }
 
 type perSecond struct {
 	S     int     `json:"s"`
@@ -55,22 +55,22 @@ type perSecond struct {
 	P99Ms float64 `json:"p99_ms"`
 }
 
-type stepSummary struct {
+type StepSummary struct {
 	Name      string             `json:"name"`
 	Requests  int                `json:"requests"`
 	Failed    int                `json:"failed"`
 	LatencyMs map[string]float64 `json:"latency_ms"`
 }
 
-type flowSummary struct {
+type FlowSummary struct {
 	Finished int                `json:"finished"`
 	Failed   int                `json:"failed"`
 	Cut      int                `json:"cut_short"` // the time ran out
 	TimeMs   map[string]float64 `json:"time_ms"`   // of the finished ones, waits included
-	Steps    []stepSummary      `json:"steps"`
+	Steps    []StepSummary      `json:"steps"`
 }
 
-type summary struct {
+type Summary struct {
 	Engine      string             `json:"engine"`
 	Requests    int                `json:"requests"`
 	Unsent      int                `json:"unsent"` // due, but every connection was busy
@@ -86,40 +86,40 @@ type summary struct {
 	Connections int                `json:"connections"`
 	StoppedS    float64            `json:"stopped_s,omitempty"` // -give-up-over ended the run here
 	PerSecond   []perSecond        `json:"per_second"`
-	Flow        *flowSummary       `json:"flow,omitempty"`
+	Flow        *FlowSummary       `json:"flow,omitempty"`
 }
 
-func percentiles(h *hist) map[string]float64 {
+func Percentiles(h *Hist) map[string]float64 {
 	ms := func(ns int64) float64 { return float64(ns) / 1e6 }
 	out := map[string]float64{"p50": ms(h.at(0.50)), "p90": ms(h.at(0.90)), "p99": ms(h.at(0.99)),
 		"p999": ms(h.at(0.999)), "max": ms(h.max), "mean": 0}
-	if h.n > 0 {
-		out["mean"] = h.sum / float64(h.n) / 1e6
+	if h.N > 0 {
+		out["mean"] = h.sum / float64(h.N) / 1e6
 	}
 	return out
 }
 
-func summarize(all []*stats) summary {
-	s := summary{Codes: map[string]int{}, Errors: map[string]int{}}
-	var lat, lag hist
+func Summarize(all []*Stats) Summary {
+	s := Summary{Codes: map[string]int{}, Errors: map[string]int{}}
+	var lat, lag Hist
 	var per []*second
 	var last int64
 	for _, w := range all {
-		lat.merge(&w.lat)
-		lag.merge(&w.lag)
+		lat.Merge(&w.lat)
+		lag.Merge(&w.lag)
 		s.Requests += w.requests
-		s.Unsent += w.unsent
+		s.Unsent += w.Unsent
 		s.Success += w.success
-		s.RPCFailed += w.rpcFailed
-		s.BytesIn += float64(w.in)
-		s.BytesOut += float64(w.out)
-		last = max(last, w.last-w.start)
+		s.RPCFailed += w.RpcFailed
+		s.BytesIn += float64(w.In)
+		s.BytesOut += float64(w.Out)
+		last = max(last, w.last-w.Start)
 		for code, n := range w.codes {
 			if n > 0 {
 				s.Codes[strconv.Itoa(code)] += n
 			}
 		}
-		for e, n := range w.errs {
+		for e, n := range w.Errs {
 			s.Errors[e] += n
 		}
 		for i, x := range w.per {
@@ -127,26 +127,26 @@ func summarize(all []*stats) summary {
 				per = append(per, &second{})
 			}
 			per[i].ok += x.ok
-			per[i].h.merge(&x.h)
+			per[i].h.Merge(&x.h)
 		}
 	}
 	s.SpanS = float64(last) / 1e9
-	s.LatencyMs, s.SendLagMs = percentiles(&lat), percentiles(&lag)
+	s.LatencyMs, s.SendLagMs = Percentiles(&lat), Percentiles(&lag)
 	for i, x := range per {
-		if x.h.n > 0 {
-			s.PerSecond = append(s.PerSecond, perSecond{i, int(x.h.n), int(x.ok), float64(x.h.at(0.99)) / 1e6})
+		if x.h.N > 0 {
+			s.PerSecond = append(s.PerSecond, perSecond{i, int(x.h.N), int(x.ok), float64(x.h.at(0.99)) / 1e6})
 		}
 	}
 	return s
 }
 
-func (s *summary) stopped(g *giveUp, start int64) {
+func (s *Summary) Stopped(g *GiveUp, start int64) {
 	if g != nil && g.at.Load() != 0 {
 		s.StoppedS = float64(g.at.Load()-start) / 1e9
 	}
 }
 
-func (s summary) print(w io.Writer, seconds float64) {
+func (s Summary) Print(w io.Writer, seconds float64) {
 	if s.StoppedS > 0 {
 		seconds = s.StoppedS
 		fmt.Fprintf(w, "gave up     after %.1f s: too many slow or failed requests\n", seconds)

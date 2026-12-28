@@ -1,4 +1,6 @@
-package main
+// Package load is what both engines share: what to send, when to send it, and
+// what came of it.
+package load
 
 import (
 	"bufio"
@@ -11,30 +13,30 @@ import (
 	"os"
 )
 
-// target is one request, as vegeta writes it.
-type target struct {
+// Target is one request, as vegeta writes it.
+type Target struct {
 	Method string              `json:"method"`
 	URL    string              `json:"url"`
 	Header map[string][]string `json:"header"`
 	Body   []byte              `json:"body"`
 }
 
-// config is what to send, and how.
-type config struct {
-	rate     float64 // of all workers together, the highest with a plan; 0 = closed loop
-	plan     plan    // nil = the same rate throughout
-	duration int64
-	timeout  int64
-	needle   []byte
-	live     io.Writer // nil = off
-	giveUp   *giveUp   // nil = never
+// Config is what to send, and how.
+type Config struct {
+	Rate     float64 // of all workers together, the highest with a plan; 0 = closed loop
+	Plan     plan    // nil = the same rate throughout
+	Duration int64
+	Timeout  int64
+	Needle   []byte
+	Live     io.Writer // nil = off
+	GiveUp   *GiveUp   // nil = never
 
-	targets []target
-	flow    []*step // set = run these in order instead of targets
+	Targets []Target
+	Flow    []*Step // set = run these in order instead of targets
 
-	http2    bool
-	streams  int // requests at once on a connection
-	insecure bool
+	Http2    bool
+	Streams  int // requests at once on a connection
+	Insecure bool
 }
 
 // lines calls f with each line that is not blank.
@@ -60,7 +62,7 @@ func lines(r io.Reader, f func(line []byte) error) error {
 	return nil
 }
 
-func checkURL(text string) (*url.URL, error) {
+func CheckURL(text string) (*url.URL, error) {
 	u, err := url.Parse(text)
 	if err != nil {
 		return nil, err
@@ -71,25 +73,25 @@ func checkURL(text string) (*url.URL, error) {
 	return u, nil
 }
 
-func load(r io.Reader, cfg *config) error {
+func ReadTargets(r io.Reader, cfg *Config) error {
 	return lines(r, func(line []byte) error {
-		var t target
+		var t Target
 		if err := json.Unmarshal(line, &t); err != nil {
 			return err
 		}
 		if t.Method == "" {
 			t.Method = "GET"
 		}
-		if _, err := checkURL(t.URL); err != nil {
+		if _, err := CheckURL(t.URL); err != nil {
 			return err
 		}
-		cfg.targets = append(cfg.targets, t)
+		cfg.Targets = append(cfg.Targets, t)
 		return nil
 	})
 }
 
-// input fills in the requests: a targets file, a flow, or one GET of a URL.
-func input(targets, flow string, args []string, cfg *config) error {
+// Input fills in the requests: a targets file, a flow, or one GET of a URL.
+func Input(targets, flow string, args []string, cfg *Config) error {
 	given := len(args)
 	for _, path := range []string{targets, flow} {
 		if path != "" {
@@ -100,10 +102,10 @@ func input(targets, flow string, args []string, cfg *config) error {
 		return fmt.Errorf("give one URL, -targets or -flow (see -help); flags go before the URL")
 	}
 	if len(args) == 1 {
-		if _, err := checkURL(args[0]); err != nil {
+		if _, err := CheckURL(args[0]); err != nil {
 			return err
 		}
-		cfg.targets = []target{{Method: "GET", URL: args[0]}}
+		cfg.Targets = []Target{{Method: "GET", URL: args[0]}}
 		return nil
 	}
 	f, err := os.Open(targets + flow)
@@ -112,9 +114,9 @@ func input(targets, flow string, args []string, cfg *config) error {
 	}
 	defer f.Close()
 	if flow != "" {
-		err = loadFlow(f, cfg)
+		err = ReadFlow(f, cfg)
 	} else {
-		err = load(f, cfg)
+		err = ReadTargets(f, cfg)
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", f.Name(), err)
@@ -122,8 +124,8 @@ func input(targets, flow string, args []string, cfg *config) error {
 	return nil
 }
 
-// request is t as Go's client takes it. The address was checked before.
-func request(t target) *http.Request {
+// Request is t as Go's client takes it. The address was checked before.
+func Request(t Target) *http.Request {
 	u, err := url.Parse(t.URL)
 	if err != nil {
 		panic(err)

@@ -1,8 +1,10 @@
-package main
+package fast
 
 import (
 	"syscall"
 	"unsafe"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/pause"
 )
 
 // poller tells a thread which of its connections have news.
@@ -12,7 +14,7 @@ type poller struct {
 }
 
 func (p *poller) open() (err error) {
-	exactPauses()
+	pause.Precise()
 	p.fd, err = syscall.EpollCreate1(0)
 	return err
 }

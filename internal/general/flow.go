@@ -1,19 +1,20 @@
-package main
+package general
 
 import (
 	"fmt"
 	"net/http"
-	"strconv"
 	"time"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
 )
 
 type stepCounts struct {
-	lat    hist
+	lat    load.Hist
 	failed int
 }
 
 type flowCounts struct {
-	time                  hist
+	time                  load.Hist
 	finished, failed, cut int
 	steps                 []stepCounts
 }
@@ -22,19 +23,19 @@ type flowCounts struct {
 // The first counts from when the turn was due, the others from when the user
 // got to them.
 func (u *user) run(j job) {
-	u.vars["user"] = value{strconv.Itoa(u.id + 1), true}
+	u.vars["user"] = load.Number(u.id + 1)
 	u.turn++
-	u.vars["turn"] = value{strconv.Itoa(u.turn), true}
+	u.vars["turn"] = load.Number(u.turn)
 	first := true
 	finish := func(count *int) {
 		u.shard.mu.Lock()
 		*count++
 		if count == &u.finished {
-			u.time.add(u.now() - j.due)
+			u.time.Add(u.now() - j.due)
 		}
 		u.shard.mu.Unlock()
 	}
-	for i, s := range u.flow {
+	for i, s := range u.Flow {
 		if s.Once && u.once[i] {
 			continue
 		}
@@ -51,7 +52,7 @@ func (u *user) run(j job) {
 		u.count(due, sent, code, err == nil, false, err)
 		u.shard.mu.Lock()
 		c := &u.steps[i]
-		c.lat.add(u.now() - due)
+		c.lat.Add(u.now() - due)
 		if err != nil {
 			c.failed++
 		}
@@ -61,15 +62,15 @@ func (u *user) run(j job) {
 			return
 		}
 		u.once[i] = s.Once
-		if left := u.end - u.now(); s.wait > 0 && left > 0 {
-			time.Sleep(min(s.wait, time.Duration(left)))
+		if left := u.end - u.now(); s.Pause > 0 && left > 0 {
+			time.Sleep(min(s.Pause, time.Duration(left)))
 		}
 	}
 	finish(&u.finished)
 }
 
-func (u *user) step(s *step) (int, error) {
-	r, err := s.request(u.vars)
+func (u *user) step(s *load.Step) (int, error) {
+	r, err := s.Request(u.vars)
 	if err != nil {
 		return 0, err
 	}
@@ -83,26 +84,26 @@ func (u *user) step(s *step) (int, error) {
 	if len(header["Set-Cookie"]) > 0 {
 		u.jar.SetCookies(r.URL, (&http.Response{Header: header}).Cookies())
 	}
-	return code, s.check(code, header, u.body.Bytes(), u.vars)
+	return code, s.Check(code, header, u.body.Bytes(), u.vars)
 }
 
-func (e *engine) flowSummary() *flowSummary {
+func (e *engine) flowSummary() *load.FlowSummary {
 	var sum flowCounts
-	sum.steps = make([]stepCounts, len(e.flow))
+	sum.steps = make([]stepCounts, len(e.Flow))
 	for _, s := range e.shards {
-		sum.time.merge(&s.time)
+		sum.time.Merge(&s.time)
 		sum.finished += s.finished
 		sum.failed += s.flowCounts.failed
 		sum.cut += s.cut
 		for i := range s.steps {
-			sum.steps[i].lat.merge(&s.steps[i].lat)
+			sum.steps[i].lat.Merge(&s.steps[i].lat)
 			sum.steps[i].failed += s.steps[i].failed
 		}
 	}
-	f := &flowSummary{Finished: sum.finished, Failed: sum.failed, Cut: sum.cut, TimeMs: percentiles(&sum.time)}
+	f := &load.FlowSummary{Finished: sum.finished, Failed: sum.failed, Cut: sum.cut, TimeMs: load.Percentiles(&sum.time)}
 	for i := range sum.steps {
 		c := &sum.steps[i]
-		f.Steps = append(f.Steps, stepSummary{e.flow[i].Name, int(c.lat.n), c.failed, percentiles(&c.lat)})
+		f.Steps = append(f.Steps, load.StepSummary{Name: e.Flow[i].Name, Requests: int(c.lat.N), Failed: c.failed, LatencyMs: load.Percentiles(&c.lat)})
 	}
 	return f
 }
