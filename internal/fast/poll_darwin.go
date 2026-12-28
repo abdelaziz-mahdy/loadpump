@@ -1,4 +1,4 @@
-package main
+package fast
 
 import "syscall"
 
@@ -49,14 +49,6 @@ func (p *poller) look() int {
 
 // conn is the k-th connection with news.
 func (p *poller) conn(k int) int { return int(p.byFD[p.events[k].Ident]) }
-
-func sleep(ns int64) {
-	if ns <= 0 {
-		return
-	}
-	tv := syscall.NsecToTimeval(max(ns, 1000))
-	syscall.Select(0, nil, nil, nil, &tv)
-}
 
 func again(call func(int, []byte) (int, error), fd int, b []byte) (int, syscall.Errno) {
 	for {

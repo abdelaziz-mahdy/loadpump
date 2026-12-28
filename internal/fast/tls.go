@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package fast
 
 import (
 	"context"
@@ -28,7 +28,9 @@ type sock struct {
 	fd       int
 	deadline time.Time // of the handshake; only then does it wait
 	shaking  bool
-	in, out  int64 // bytes on the wire
+	in, out  int64  // bytes on the wire
+	hold     bool   // keep what the socket does not take, for flush
+	rest     []byte // that
 }
 
 func (s *sock) Read(b []byte) (int, error) {
@@ -54,6 +56,10 @@ func (s *sock) Read(b []byte) (int, error) {
 }
 
 func (s *sock) Write(b []byte) (int, error) {
+	if s.hold {
+		s.rest = append(s.rest, b...)
+		return len(b), s.flush()
+	}
 	n, e := write(s.fd, b)
 	if e != 0 {
 		return 0, e
@@ -63,6 +69,22 @@ func (s *sock) Write(b []byte) (int, error) {
 	}
 	s.out += int64(n)
 	return n, nil
+}
+
+func (s *sock) flush() error {
+	if len(s.rest) == 0 {
+		return nil
+	}
+	n, e := write(s.fd, s.rest)
+	if e == syscall.EAGAIN {
+		return nil
+	}
+	if e != 0 {
+		return e
+	}
+	s.out += int64(n)
+	s.rest = s.rest[:copy(s.rest, s.rest[n:])]
+	return nil
 }
 
 // The rest is here for net.Conn; nothing calls it.
@@ -80,6 +102,13 @@ type shaken struct {
 	list []handshake
 }
 
+func (s *shaken) add(h handshake) {
+	s.mu.Lock()
+	s.list = append(s.list, h)
+	s.mu.Unlock()
+	s.n.Add(1)
+}
+
 type handshake struct {
 	conn int
 	err  error
@@ -91,14 +120,10 @@ type handshake struct {
 func (w *worker) shake(i int) {
 	c := w.conns[i]
 	c.state = shaking
-	c.sock = &sock{fd: c.fd, shaking: true, deadline: w.begin.Add(time.Duration(c.sent + w.timeout))}
+	c.sock = &sock{fd: c.fd, shaking: true, deadline: w.begin.Add(time.Duration(c.sent + w.Timeout))}
 	c.tls = tls.Client(c.sock, w.tls)
 	go func() {
-		err := c.tls.HandshakeContext(context.Background())
-		w.shaken.mu.Lock()
-		w.shaken.list = append(w.shaken.list, handshake{i, err})
-		w.shaken.mu.Unlock()
-		w.shaken.n.Add(1)
+		w.shaken.add(handshake{i, c.tls.HandshakeContext(context.Background())})
 	}()
 }
 
@@ -110,6 +135,10 @@ func (w *worker) pickUp() {
 	w.shaken.n.Store(0)
 	w.shaken.mu.Unlock()
 	for _, h := range list {
+		if w.Http2 {
+			w.h2Shaken(h)
+			continue
+		}
 		w.conns[h.conn].sock.shaking = false
 		if h.err != nil {
 			w.fail(h.conn, h.err.Error())

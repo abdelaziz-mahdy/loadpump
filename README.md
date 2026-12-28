@@ -4,20 +4,32 @@ A fast HTTP load generator for Linux, macOS and Windows. It sends requests at a
 fixed rate, or as fast as the server answers, and stays out of the way of what
 you are measuring.
 
-| | Most requests/s | p99 it reports at 50,000/s | Server time per request | Fixed rate | Mixed GET/POST list |
-|---|--:|--:|--:|:-:|:-:|
-| **loadpump** | **620,000** | **0.10 ms** | **14.3 µs** | yes | yes |
-| [wrk](https://github.com/wg/wrk) | 562,000 | – | – | no | Lua script |
-| [h2load](https://nghttp2.org/documentation/h2load-howto.html) | 557,000 | – | 17.2 µs | yes | no |
-| [oha](https://github.com/hatoo/oha) | 519,000 | 3.04 ms | 24.6 µs | yes | no |
-| [bombardier](https://github.com/codesenberg/bombardier) | 384,000 | 2.40 ms | 21.0 µs | yes | no |
-| [vegeta](https://github.com/tsenart/vegeta) | 92,000 | 1.48 ms | 15.6 µs | yes | yes |
-| [wrk2](https://github.com/giltene/wrk2) | – | 4.74 ms | 22.9 µs | yes | Lua script |
+Most requests a second each tool can send:
 
-Same nginx, same 4 cores for each tool, median of 5 runs
+| | HTTP | HTTPS | HTTP/2 | Memory |
+|---|--:|--:|--:|--:|
+| **loadpump** | **632,000** | **532,000** | **476,000** | 11 to 20 MB |
+| [h2load](https://nghttp2.org/documentation/h2load-howto.html) | 580,000 | 436,000 | 391,000 | 88 to 94 MB |
+| [wrk](https://github.com/wg/wrk) | 580,000 | 472,000 | – | 9 to 16 MB |
+| [oha](https://github.com/hatoo/oha) | 537,000 | 447,000 | 359,000 | 327 to 457 MB |
+| [bombardier](https://github.com/codesenberg/bombardier) | 400,000 | 366,000 | 37,000 | 10 to 38 MB |
+| [vegeta](https://github.com/tsenart/vegeta) | 93,000 | 107,000 | 57,000 | 36 to 43 MB |
+
+At a fixed 50,000 requests a second:
+
+| | p99 it reports | Its own CPU per request | Server CPU per request | Memory |
+|---|--:|--:|--:|--:|
+| **loadpump** | **0.11 ms** | **13.7 µs** | **12.8 µs** | 8 MB |
+| h2load | – | 14.0 µs | 17.3 µs | 49 MB |
+| [wrk2](https://github.com/giltene/wrk2) | 2.81 ms | 22.8 µs | 23.4 µs | 7 MB |
+| bombardier | 2.20 ms | 24.5 µs | 20.9 µs | 12 MB |
+| oha | 1.81 ms | 29.3 µs | 21.5 µs | 60 MB |
+| vegeta | 1.00 ms | 53.0 µs | 16.1 µs | 35 MB |
+
+Same nginx and same 4 cores for each tool, median of 3 runs
 ([details](#check-the-numbers)). The server is the same in every row, so a
 higher p99 is delay the tool added, and extra server time is work the tool
-caused. Both are measured at 50,000 requests a second.
+caused.
 
 ## Use it
 
@@ -26,6 +38,7 @@ go install github.com/abdelaziz-mahdy/loadpump@latest
 
 loadpump -rate 50000 -duration 10s http://localhost:8000/   # fixed rate
 loadpump -conns 256 -duration 10s http://localhost:8000/    # as fast as it answers
+loadpump -n 1000 -body '{"title":"hi"}' -H 'X-Key: abc' http://localhost:8000/notes/
 ```
 
 ```
@@ -44,16 +57,29 @@ vegeta's JSON, with the body in base64:
 {"method":"POST","url":"http://localhost:8000/notes/","header":{"Content-Type":["application/json"]},"body":"eyJ0aXRsZSI6ImhpIn0="}
 ```
 
-More flags:
+The rest, by what you want to do (`-help` lists every flag):
 
 | | |
 |---|---|
-| `-live` | a line a second while it runs, with a bar for the rate |
+| **Shape the load** | |
 | `-stages 30s:1000,1m:1000,10s:0` | climb to 1,000 a second, stay there, go back down |
-| `-http2 -streams 10` | HTTP/2, with 10 requests at once on each connection |
-| `-insecure` | accept a self-signed certificate |
+| `-n 1000` | send this many, in place of `-duration` |
+| `-warm-up 5s` | run this long before, without counting it |
 | `-give-up-over 100ms` | stop as soon as the p99 is sure to end above 100 ms |
+| **Read the result** | |
+| `-live` | a line a second while it runs, with a bar for the rate |
 | `-json` | the full result, with a per-second breakdown |
+| `-expect 'p99<100ms,failed<1%'` | exit with 1 if it is not met, for CI |
+| **Set the request** | |
+| `-method`, `-body` (text or `@file`), `-H`, `-user name:password` | as in curl; `-H` and `-user` also work with a file of requests |
+| `-redirects 5` | follow up to 5 |
+| `-body-must-contain ok` | count other replies as failed |
+| **Set the connection** | |
+| `-http2 -streams 10` | HTTP/2, with 10 requests at once on each connection |
+| `-no-keep-alive` | a new connection for each request |
+| `-connect-to 10.0.0.5:8000` | go there whatever the URL says; or `unix:/path` |
+| `-proxy http://host:port` | go through a proxy |
+| `-insecure`, `-cacert`, `-cert`, `-key` | trust any certificate, trust yours, show one |
 
 ### Users who log in
 
@@ -70,6 +96,8 @@ keeps a value from the reply, and `{{name}}` puts it in a later step:
 - `status` and `contains` check the reply. A failed step ends that turn.
 - `json` or `form` is the body. `save` can also read `header:Name`.
 - `-conns` is the number of users, and `-rate` counts flows, not requests.
+- `-data users.jsonl` gives each user a line of a file. A line such as
+  `{"name":"ann","password":"x"}` makes `{{name}}` and `{{password}}` work.
 
 ## Why it exists
 
@@ -83,11 +111,10 @@ and writes in one run, or latency precise enough to tell fast servers apart.
 ## Four things worth knowing
 
 - **It has two engines**, and picks the faster one that can do the job. The fast
-  one speaks HTTP/1.1 and HTTPS to one host, on Linux and macOS: the numbers
-  here are its. The general one, Go's own HTTP client, does HTTP/2, flows,
-  several hosts and Windows, at about a third of the speed. The result says
+  one sends to one host, on Linux and macOS: the numbers here are its. The
+  general one, Go's own HTTP client, does the rest at about a third of the
+  speed: flows, several hosts, redirects, proxies and Windows. The result says
   which one ran.
-
 - **Latency counts from when a request was due**, not from when it was sent. If
   the server stalls, the requests that had to wait show it. (Tools that skip
   this hide the worst delays, known as coordinated omission.)
@@ -100,31 +127,28 @@ and writes in one run, or latency precise enough to tell fast servers apart.
 
 ## When to use something else
 
-- **The most HTTP/2 can do:** h2load or oha, which send up to twice as much as
-  loadpump's general engine.
-- **HTTP/3 or WebSockets:** h2load can be built with HTTP/3, and k6 has
-  WebSockets.
-- **Flows with branches, loops or test data:** [k6](https://github.com/grafana/k6)
-  runs JavaScript.
-- **Lowest processor use by the tool at a fixed rate:** h2load (14.2 µs a
-  request against loadpump's 20.8), if you do not need percentiles. The naps
-  cost more at low rates: about a third of a core at 2,000 requests a second.
+- **HTTP/3:** h2load or oha, built with it.
+- **WebSockets, gRPC, or flows with branches and loops:**
+  [k6](https://github.com/grafana/k6), which runs JavaScript. For plain flows
+  loadpump sends about 1.5 times as many requests.
 
 ## Check the numbers
 
 ```bash
 compare/compare.py max     # the most each tool can send
 compare/compare.py rate    # 50,000 requests a second from each
+compare/compare.py max --proto https    # or http2
+compare/compare.py flow    # log in, create, read: against k6
 compare/compare.py known   # a server with known delays that counts its requests
 ```
 
-The last one checks that loadpump is right, not only fast. The server takes
+`known` checks that loadpump is right, not only fast. The server takes
 5 ms, or 50 ms for 2% of requests. loadpump reported a p50 of 5.11 ms and a p99
 of 50.33 ms, and the server counted every request it said it sent.
 
 Measured on 2026-12-28 on an Apple M2 Pro in Docker, with 128 connections, 4
-cores for the tool and 5 for the server. loadpump and wrk are close enough at
-the top that another machine could swap them.
+cores for the tool and 5 for the server. loadpump, h2load and wrk are close
+enough on plain HTTP that another machine could swap them.
 
 ## License
 

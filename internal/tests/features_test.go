@@ -1,4 +1,4 @@
-package main
+package tests
 
 import (
 	"bytes"
@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,41 +15,19 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/fast"
+	"github.com/abdelaziz-mahdy/loadpump/internal/general"
+	"github.com/abdelaziz-mahdy/loadpump/internal/load"
 )
 
 var quiet = log.New(io.Discard, "", 0)
 
-func TestStages(t *testing.T) {
-	p, err := parseStages("2s:100, 3s:100,2s:0,1s:0,1s:50", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.peak() != 100 || p.length() != int64(9*time.Second) {
-		t.Fatal(p.peak(), p.length())
-	}
-	// 100 climbing, 300 level, 100 falling, none, 25 climbing.
-	for n, want := range map[float64]float64{0: 0, 25: 1, 100: 2, 250: 3.5, 400: 5, 475: 6, 500: 8, 506.25: 8.5, 525: 9, 9999: 9} {
-		if got := float64(p.at(n)) / 1e9; math.Abs(got-want) > 1e-6 {
-			t.Errorf("request %v at %v s, want %v", n, got, want)
-		}
-	}
-	for n := range 525 {
-		if p.at(float64(n)) > p.at(float64(n+1)) {
-			t.Fatalf("request %d is due after the next", n)
-		}
-	}
-	for _, bad := range []string{"", "10", "1s", "1s:-1", "0s:5", "1s:0", "x:5", "1s:NaN", "1s:Inf"} {
-		if _, err := parseStages(bad, 0); err == nil {
-			t.Errorf("accepted %q", bad)
-		}
-	}
-}
-
 func TestStagesAreSent(t *testing.T) {
 	both(t, func(t *testing.T, run engineFunc) {
-		cfg := serve(t, func(http.ResponseWriter, *http.Request) {}, target{Method: "GET", URL: "/"})
-		cfg.plan, _ = parseStages("1s:1000,1s:1000,1s:0", 0)
-		cfg.rate, cfg.duration = cfg.plan.peak(), cfg.plan.length()
+		cfg := serve(t, func(http.ResponseWriter, *http.Request) {}, load.Target{Method: "GET", URL: "/"})
+		cfg.Plan, _ = load.ParseStages("1s:1000,1s:1000,1s:0", 0)
+		cfg.Rate, cfg.Duration = cfg.Plan.Peak(), cfg.Plan.Length()
 		s := run(cfg, 200, 2)
 		if s.Requests != 2000 || s.Success != 2000 || len(s.PerSecond) != 3 {
 			t.Fatalf("%+v", s)
@@ -78,10 +55,10 @@ func TestIPv6(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 	both(t, func(t *testing.T, run engineFunc) {
-		cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, streams: 1, rate: 500,
-			duration: int64(time.Second), timeout: int64(time.Second)}
-		if why, err := prepare(&cfg); err != nil || why != noFast {
-			t.Fatal(why, err)
+		cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: srv.URL}}, Streams: 1, Rate: 500,
+			Duration: int64(time.Second), Timeout: int64(time.Second)}
+		if why := fast.Cannot(cfg); why != fast.Missing {
+			t.Fatal(why)
 		}
 		if s := run(cfg, 50, 2); s.Success != 500 {
 			t.Fatalf("%+v", s)
@@ -92,8 +69,8 @@ func TestIPv6(t *testing.T) {
 func TestLive(t *testing.T) {
 	both(t, func(t *testing.T, run engineFunc) {
 		var out bytes.Buffer
-		cfg := serve(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) }, target{Method: "GET", URL: "/"})
-		cfg.rate, cfg.duration, cfg.live = 1000, int64(2500*time.Millisecond), &out
+		cfg := serve(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) }, load.Target{Method: "GET", URL: "/"})
+		cfg.Rate, cfg.Duration, cfg.Live = 1000, int64(2500*time.Millisecond), &out
 		run(cfg, 100, 2)
 		got := strings.Split(strings.TrimSpace(out.String()), "\n")
 		if len(got) != 3 || !strings.Contains(got[2], "█") {
@@ -134,28 +111,25 @@ func TestHTTPS(t *testing.T) {
 				}
 				fmt.Fprint(w, "ok")
 			})
-			for name, run := range map[string]engineFunc{"fast": fast, "general": general} {
-				if name == "fast" && (http2 || noFast != "") {
+			for name, run := range map[string]engineFunc{"fast": must(t, fast.Run), "general": must(t, general.Run)} {
+				if name == "fast" && fast.Missing != "" {
 					continue
 				}
 				conns.Store(0)
-				cfg := config{targets: []target{{Method: "POST", URL: srv.URL + "/n", Body: []byte("note"), Header: map[string][]string{"X-A": {"b"}}}},
-					http2: http2, streams: 1, rate: 1000, duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
-				if why, err := prepare(&cfg); (why == "") != (!http2 && noFast == "") || err != nil {
-					t.Fatal("the wrong engine took it:", why, err)
+				cfg := load.Config{Targets: []load.Target{{Method: "POST", URL: srv.URL + "/n", Body: []byte("note"), Header: map[string][]string{"X-A": {"b"}}}},
+					Http2: http2, Streams: 1, Rate: 1000, Duration: int64(time.Second), Timeout: int64(5 * time.Second), Insecure: true}
+				if why := fast.Cannot(cfg); why != fast.Missing {
+					t.Fatal("the wrong engine took it:", why)
 				}
 				s := run(cfg, 20, 2)
 				if s.Success != 1000 || wrong.Load() != 0 || conns.Load() > 20 || s.BytesIn < 1000*40 {
 					t.Fatalf("%s: wrong %d, connections %d, %+v", name, wrong.Load(), conns.Load(), s)
 				}
-				cfg.rate, cfg.duration = 0, int64(300*time.Millisecond)
+				cfg.Rate, cfg.Duration = 0, int64(300*time.Millisecond)
 				if s := run(cfg, 20, 2); s.Success != s.Requests || s.Success < 200 {
 					t.Fatalf("%s, closed loop: %+v", name, s)
 				}
-				cfg.insecure, cfg.rate = false, 100
-				if cfg.tls != nil {
-					cfg.tls.InsecureSkipVerify = false
-				}
+				cfg.Insecure, cfg.Rate = false, 100
 				if s := run(cfg, 20, 2); s.Success != 0 || s.Requests != 30 {
 					t.Fatalf("%s trusted a certificate it should not: %+v", name, s)
 				}
@@ -183,11 +157,8 @@ func TestTLSTrouble(t *testing.T) {
 		}
 	})
 	both(t, func(t *testing.T, run engineFunc) {
-		cfg := config{targets: []target{{Method: "POST", URL: srv.URL}}, streams: 1, rate: 400, needle: []byte("good"),
-			duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
-		if _, err := prepare(&cfg); err != nil {
-			t.Fatal(err)
-		}
+		cfg := load.Config{Targets: []load.Target{{Method: "POST", URL: srv.URL}}, Streams: 1, Rate: 400, Needle: []byte("good"),
+			Duration: int64(time.Second), Timeout: int64(5 * time.Second), Insecure: true}
 		if s := run(cfg, 50, 2); s.Requests != 400 || s.Success != 300 || s.RPCFailed != 0 || s.Codes["0"] != 100 {
 			t.Fatalf("%+v", s)
 		}
@@ -198,11 +169,8 @@ func TestTLSTrouble(t *testing.T) {
 	}
 	defer l.Close()
 	both(t, func(t *testing.T, run engineFunc) {
-		cfg := config{targets: []target{{Method: "GET", URL: "https://" + l.Addr().String()}}, streams: 1, rate: 20,
-			duration: int64(500 * time.Millisecond), timeout: int64(300 * time.Millisecond)}
-		if _, err := prepare(&cfg); err != nil {
-			t.Fatal(err)
-		}
+		cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: "https://" + l.Addr().String()}}, Streams: 1, Rate: 20,
+			Duration: int64(500 * time.Millisecond), Timeout: int64(300 * time.Millisecond)}
 		if s := run(cfg, 50, 2); s.Errors["timeout"] != 10 || s.Success != 0 {
 			t.Fatalf("%+v", s)
 		}
@@ -219,12 +187,16 @@ func TestStreams(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		now.Add(-1)
 	})
-	cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, http2: true, streams: 10,
-		duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
-	s := general(cfg, 4, 2)
-	if s.Success != s.Requests || most.Load() != 40 || conns.Load() != 4 || s.Connections != 4 {
-		t.Fatalf("at once %d, connections %d, %+v", most.Load(), conns.Load(), s)
-	}
+	cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: srv.URL}}, Http2: true, Streams: 10,
+		Duration: int64(time.Second), Timeout: int64(5 * time.Second), Insecure: true}
+	both(t, func(t *testing.T, run engineFunc) {
+		most.Store(0)
+		conns.Store(0)
+		s := run(cfg, 4, 2)
+		if s.Success != s.Requests || most.Load() != 40 || conns.Load() != 4 || s.Connections != 4 {
+			t.Fatalf("at once %d, connections %d, %+v", most.Load(), conns.Load(), s)
+		}
+	})
 }
 
 func TestPlainHTTP2(t *testing.T) {
@@ -238,11 +210,13 @@ func TestPlainHTTP2(t *testing.T) {
 	srv.Config.Protocols.SetUnencryptedHTTP2(true)
 	srv.Start()
 	defer srv.Close()
-	cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, http2: true, streams: 1, rate: 500,
-		duration: int64(time.Second), timeout: int64(time.Second)}
-	if s := general(cfg, 10, 2); s.Success != 500 || wrong.Load() != 0 {
-		t.Fatalf("wrong %d, %+v", wrong.Load(), s)
-	}
+	cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: srv.URL}}, Http2: true, Streams: 1, Rate: 500,
+		Duration: int64(time.Second), Timeout: int64(time.Second)}
+	both(t, func(t *testing.T, run engineFunc) {
+		if s := run(cfg, 10, 2); s.Success != 500 || wrong.Load() != 0 {
+			t.Fatalf("wrong %d, %+v", wrong.Load(), s)
+		}
+	})
 }
 
 // A server without HTTP/2 must be an error, not a quiet HTTP/1.1.
@@ -252,11 +226,13 @@ func TestNoHTTP2(t *testing.T) {
 	srv.Config.ErrorLog = quiet
 	srv.StartTLS()
 	defer srv.Close()
-	cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, http2: true, streams: 1, rate: 50, insecure: true,
-		duration: int64(time.Second), timeout: int64(time.Second)}
-	if s := general(cfg, 10, 2); s.Success != 0 || s.Requests != 50 || len(s.Errors) > 2 {
-		t.Fatalf("%+v", s)
-	}
+	cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: srv.URL}}, Http2: true, Streams: 1, Rate: 50, Insecure: true,
+		Duration: int64(time.Second), Timeout: int64(time.Second)}
+	both(t, func(t *testing.T, run engineFunc) {
+		if s := run(cfg, 10, 2); s.Success != 0 || s.Requests != 50 || len(s.Errors) > 2 {
+			t.Fatalf("%+v", s)
+		}
+	})
 }
 
 func TestTwoHosts(t *testing.T) {
@@ -265,12 +241,12 @@ func TestTwoHosts(t *testing.T) {
 	defer one.Close()
 	two := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { b.Add(1) }))
 	defer two.Close()
-	cfg := config{targets: []target{{Method: "GET", URL: one.URL}, {Method: "GET", URL: two.URL}}, streams: 1, rate: 500,
-		duration: int64(time.Second), timeout: int64(time.Second)}
-	if why, _ := prepare(&cfg); why == "" {
+	cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: one.URL}, {Method: "GET", URL: two.URL}}, Streams: 1, Rate: 500,
+		Duration: int64(time.Second), Timeout: int64(time.Second)}
+	if fast.Cannot(cfg) == "" {
 		t.Fatal("the fast engine took two hosts")
 	}
-	if s := general(cfg, 20, 2); s.Success != 500 || a.Load() != 250 || b.Load() != 250 {
+	if s := must(t, general.Run)(cfg, 20, 2); s.Success != 500 || a.Load() != 250 || b.Load() != 250 {
 		t.Fatalf("%d and %d, %+v", a.Load(), b.Load(), s)
 	}
 }
@@ -321,9 +297,9 @@ const shopFlow = `
 {"name":"read","url":"HOST/items/{{item}}?t={{token}}","contains":"here"}
 `
 
-func flowConfig(t *testing.T, text string) config {
-	cfg := config{streams: 1, duration: int64(time.Second), timeout: int64(time.Second)}
-	if err := loadFlow(strings.NewReader(text), &cfg); err != nil {
+func flowConfig(t *testing.T, text string) load.Config {
+	cfg := load.Config{Streams: 1, Duration: int64(time.Second), Timeout: int64(time.Second)}
+	if err := load.ReadFlow(strings.NewReader(text), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	return cfg
@@ -333,8 +309,8 @@ func TestFlow(t *testing.T) {
 	for _, rate := range []float64{0, 200} {
 		srv, logins, users := shop(t)
 		cfg := flowConfig(t, strings.ReplaceAll(shopFlow, "HOST", srv.URL))
-		cfg.rate = rate
-		s := general(cfg, 10, 2)
+		cfg.Rate = rate
+		s := must(t, general.Run)(cfg, 10, 2)
 		n := 0
 		users.Range(func(any, any) bool { n++; return true })
 		f := s.Flow
@@ -360,27 +336,10 @@ func TestFlowFailures(t *testing.T) {
 		`a: the reply does not contain "zzz"`:     `{"name":"a","method":"POST","url":"HOST/login","form":{"name":"x"},"contains":"zzz"}`,
 	} {
 		cfg := flowConfig(t, strings.ReplaceAll(text+"\n"+`{"name":"never","url":"HOST/items/7"}`, "HOST", srv.URL))
-		cfg.rate, cfg.duration = 100, int64(200*time.Millisecond)
-		s := general(cfg, 10, 2)
+		cfg.Rate, cfg.Duration = 100, int64(200*time.Millisecond)
+		s := must(t, general.Run)(cfg, 10, 2)
 		if s.Errors[want] != 20 || s.Success != 0 || s.Flow.Failed != 20 || s.Flow.Steps[1].Requests != 0 {
 			t.Errorf("%s: %+v %+v", want, s, s.Flow)
-		}
-	}
-}
-
-func TestRejectsBadFlows(t *testing.T) {
-	for _, bad := range []string{
-		`{"url":"http://a/{{token}}"}`,
-		`{"url":"http://a/","sav":{"a":"b"}}`,
-		`{"url":"http://a/","wait":"5"}`,
-		`{"url":"http://a/","once":true}`,
-		`{"url":"/a"}`,
-		`{"url":"http://a/","json":{},"form":{}}`,
-		`{"url":"http://a/{{user"}`,
-		"",
-	} {
-		if loadFlow(strings.NewReader(bad), &config{}) == nil {
-			t.Errorf("accepted %q", bad)
 		}
 	}
 }
@@ -401,9 +360,9 @@ func TestGiveUp(t *testing.T) {
 					}
 					w.WriteHeader(c.code)
 				}
-			}, target{Method: "GET", URL: "/"})
-			cfg.rate, cfg.duration = 1000, int64(2*time.Second)
-			cfg.giveUp = &giveUp{limit: int64(500 * time.Millisecond), allowed: 20}
+			}, load.Target{Method: "GET", URL: "/"})
+			cfg.Rate, cfg.Duration = 1000, int64(2*time.Second)
+			cfg.GiveUp = &load.GiveUp{Limit: int64(500 * time.Millisecond), Allowed: 20}
 			s := run(cfg, 200, 2)
 			bad := s.LatencyMs["p99"] >= 500 || float64(s.Requests-s.Success) > 0.01*float64(s.Requests)
 			if stopped := s.StoppedS > 0; stopped != c.stops || bad != c.stops {

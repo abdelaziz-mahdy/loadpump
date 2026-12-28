@@ -1,4 +1,4 @@
-package main
+package load
 
 import "math/bits"
 
@@ -10,8 +10,8 @@ const (
 	buckets = sub * (40 - subBits) // up to 2^39 ns, about 9 minutes
 )
 
-type hist struct {
-	n     uint64
+type Hist struct {
+	N     uint64
 	sum   float64
 	max   int64
 	count [buckets]uint32
@@ -34,27 +34,27 @@ func upper(i int) int64 {
 	return (int64(i-e*sub)+1)<<e - 1
 }
 
-func (h *hist) add(ns int64) {
+func (h *Hist) Add(ns int64) {
 	h.count[bucket(ns)]++
-	h.n++
+	h.N++
 	h.sum += float64(ns)
 	h.max = max(h.max, ns)
 }
 
-func (h *hist) merge(o *hist) {
+func (h *Hist) Merge(o *Hist) {
 	for i, c := range o.count {
 		h.count[i] += c
 	}
-	h.n += o.n
+	h.N += o.N
 	h.sum += o.sum
 	h.max = max(h.max, o.max)
 }
 
-func (h *hist) at(q float64) int64 {
-	if h.n == 0 {
+func (h *Hist) at(q float64) int64 {
+	if h.N == 0 {
 		return 0
 	}
-	want := uint64(q*float64(h.n) + 0.999999)
+	want := uint64(q*float64(h.N) + 0.999999)
 	var seen uint64
 	for i, c := range h.count {
 		seen += uint64(c)

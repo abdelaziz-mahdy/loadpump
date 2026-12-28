@@ -1,8 +1,10 @@
-package main
+package fast
 
 import (
 	"syscall"
 	"unsafe"
+
+	"github.com/abdelaziz-mahdy/loadpump/internal/pause"
 )
 
 // poller tells a thread which of its connections have news.
@@ -12,8 +14,7 @@ type poller struct {
 }
 
 func (p *poller) open() (err error) {
-	const setTimerSlack = 29 // wake when asked, not up to 50 us later
-	syscall.RawSyscall(syscall.SYS_PRCTL, setTimerSlack, 1, 0)
+	pause.Precise()
 	p.fd, err = syscall.EpollCreate1(0)
 	return err
 }
@@ -43,14 +44,6 @@ func (p *poller) look() int {
 
 // conn is the k-th connection with news.
 func (p *poller) conn(k int) int { return int(p.events[k].Fd) }
-
-func sleep(ns int64) {
-	if ns <= 0 {
-		return
-	}
-	ts := syscall.NsecToTimespec(ns)
-	syscall.RawSyscall(syscall.SYS_NANOSLEEP, uintptr(unsafe.Pointer(&ts)), 0, 0)
-}
 
 func raw(trap, a, b, c uintptr) (int, syscall.Errno) {
 	for {

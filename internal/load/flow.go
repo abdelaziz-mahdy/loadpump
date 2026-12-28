@@ -1,4 +1,4 @@
-package main
+package load
 
 import (
 	"bytes"
@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// step is one request of a flow. {{name}} in its url, header, json and form is
+// Step is one request of a flow. {{name}} in its url, header, json and form is
 // replaced by a value an earlier step saved, or by {{user}} or {{turn}}.
-type step struct {
+type Step struct {
 	Name     string              `json:"name"`
 	Method   string              `json:"method"`
 	URL      string              `json:"url"`
@@ -27,21 +27,28 @@ type step struct {
 	Once     bool                `json:"once"`     // only on each user's first turn
 	Wait     string              `json:"wait"`     // pause after it
 
-	wait time.Duration
+	Pause time.Duration
 }
 
-// value is something a step saved. bare is set for numbers and booleans, so
+// Value is something a step saved. bare is set for numbers and booleans, so
 // that "{{id}}" in a JSON body becomes 7 and not "7".
-type value struct {
+type Value struct {
 	text string
 	bare bool
 }
 
-func loadFlow(r io.Reader, cfg *config) error {
+func Number(n int) Value { return Value{strconv.Itoa(n), true} }
+
+func ReadFlow(r io.Reader, cfg *Config) error {
 	known := []string{"user", "turn"}
+	if len(cfg.Data) > 0 {
+		for k := range cfg.Data[0] {
+			known = append(known, k)
+		}
+	}
 	repeats := false
 	err := lines(r, func(line []byte) error {
-		s := &step{Method: "GET"}
+		s := &Step{Method: "GET"}
 		d := json.NewDecoder(bytes.NewReader(line))
 		d.DisallowUnknownFields() // a misspelt field would go unnoticed
 		if err := d.Decode(s); err != nil {
@@ -55,23 +62,23 @@ func loadFlow(r io.Reader, cfg *config) error {
 		}
 		if s.Wait != "" {
 			var err error
-			if s.wait, err = time.ParseDuration(s.Wait); err != nil {
+			if s.Pause, err = time.ParseDuration(s.Wait); err != nil {
 				return err
 			}
 		}
 		// Fill it in once with a stand-in for every value, so mistakes show
 		// now and not halfway through the run.
-		stand := map[string]value{}
+		stand := map[string]Value{}
 		for _, k := range known {
-			stand[k] = value{"1", true}
+			stand[k] = Value{"1", true}
 		}
-		if _, err := s.request(stand); err != nil {
+		if _, err := s.Request(stand); err != nil {
 			return err
 		}
 		for k := range s.Save {
 			known = append(known, k)
 		}
-		cfg.flow = append(cfg.flow, s)
+		cfg.Flow = append(cfg.Flow, s)
 		repeats = repeats || !s.Once
 		return nil
 	})
@@ -82,7 +89,7 @@ func loadFlow(r io.Reader, cfg *config) error {
 }
 
 // fill replaces each {{name}} in text by its value, as escape writes it.
-func fill(text string, vars map[string]value, escape func(string) string) (string, error) {
+func fill(text string, vars map[string]Value, escape func(string) string) (string, error) {
 	var b strings.Builder
 	for {
 		before, rest, ok := strings.Cut(text, "{{")
@@ -109,13 +116,13 @@ func inJSON(s string) string {
 	return string(b[1 : len(b)-1])
 }
 
-func (s *step) request(vars map[string]value) (*http.Request, error) {
-	t := target{Method: s.Method, Header: map[string][]string{}}
+func (s *Step) Request(vars map[string]Value) (*http.Request, error) {
+	t := Target{Method: s.Method, Header: map[string][]string{}}
 	var err error
 	if t.URL, err = fill(s.URL, vars, inURL); err != nil {
 		return nil, err
 	}
-	if _, err = checkURL(t.URL); err != nil {
+	if _, err = CheckURL(t.URL); err != nil {
 		return nil, err
 	}
 	switch {
@@ -150,42 +157,42 @@ func (s *step) request(vars map[string]value) (*http.Request, error) {
 			t.Header[k] = append(t.Header[k], v)
 		}
 	}
-	return t.request(), nil
+	return Request(t), nil
 }
 
 // pick is the value at a path such as items.0.id in a JSON document.
-func pick(doc any, path string) (value, bool) {
+func pick(doc any, path string) (Value, bool) {
 	for _, key := range strings.Split(path, ".") {
 		switch d := doc.(type) {
 		case map[string]any:
 			v, ok := d[key]
 			if !ok {
-				return value{}, false
+				return Value{}, false
 			}
 			doc = v
 		case []any:
 			i, err := strconv.Atoi(key)
 			if err != nil || i < 0 || i >= len(d) {
-				return value{}, false
+				return Value{}, false
 			}
 			doc = d[i]
 		default:
-			return value{}, false
+			return Value{}, false
 		}
 	}
 	switch d := doc.(type) {
 	case string:
-		return value{d, false}, true
+		return Value{d, false}, true
 	case json.Number:
-		return value{d.String(), true}, true
+		return Value{d.String(), true}, true
 	case bool:
-		return value{strconv.FormatBool(d), true}, true
+		return Value{strconv.FormatBool(d), true}, true
 	}
-	return value{}, false // null, a list or an object
+	return Value{}, false // null, a list or an object
 }
 
-// check says what is wrong with a reply, if anything, and saves from it.
-func (s *step) check(code int, header http.Header, body []byte, vars map[string]value) error {
+// Check says what is wrong with a reply, if anything, and saves from it.
+func (s *Step) Check(code int, header http.Header, body []byte, vars map[string]Value) error {
 	if s.Status != 0 && code != s.Status {
 		return fmt.Errorf("%s: status %d, expected %d", s.Name, code, s.Status)
 	}
@@ -195,7 +202,7 @@ func (s *step) check(code int, header http.Header, body []byte, vars map[string]
 	if s.Contains == "" && len(s.Save) == 0 {
 		return nil
 	}
-	body = plain(body)
+	body = Plain(body)
 	if !bytes.Contains(body, []byte(s.Contains)) {
 		return fmt.Errorf("%s: the reply does not contain %q", s.Name, s.Contains)
 	}
@@ -206,7 +213,7 @@ func (s *step) check(code int, header http.Header, body []byte, vars map[string]
 			if v == "" {
 				return fmt.Errorf("%s: the reply has no %s header", s.Name, name)
 			}
-			vars[k] = value{v, false}
+			vars[k] = Value{v, false}
 			continue
 		}
 		if doc == nil {
@@ -223,104 +230,4 @@ func (s *step) check(code int, header http.Header, body []byte, vars map[string]
 		vars[k] = v
 	}
 	return nil
-}
-
-type stepCounts struct {
-	lat    hist
-	failed int
-}
-
-type flowCounts struct {
-	time                  hist
-	finished, failed, cut int
-	steps                 []stepCounts
-}
-
-// run is one user's turn: every step in order, up to the first that fails.
-// The first counts from when the turn was due, the others from when the user
-// got to them.
-func (u *user) run(j job) {
-	u.vars["user"] = value{strconv.Itoa(u.id + 1), true}
-	u.turn++
-	u.vars["turn"] = value{strconv.Itoa(u.turn), true}
-	first := true
-	finish := func(count *int) {
-		u.shard.mu.Lock()
-		*count++
-		if count == &u.finished {
-			u.time.add(u.now() - j.due)
-		}
-		u.shard.mu.Unlock()
-	}
-	for i, s := range u.flow {
-		if s.Once && u.once[i] {
-			continue
-		}
-		sent := u.now()
-		due := sent
-		if first {
-			due = j.due
-		} else if sent >= u.end {
-			finish(&u.cut)
-			return
-		}
-		first = false
-		code, err := u.step(s)
-		u.count(due, sent, code, err == nil, false, err)
-		u.shard.mu.Lock()
-		c := &u.steps[i]
-		c.lat.add(u.now() - due)
-		if err != nil {
-			c.failed++
-		}
-		u.shard.mu.Unlock()
-		if err != nil {
-			finish(&u.flowCounts.failed)
-			return
-		}
-		u.once[i] = s.Once
-		if left := u.end - u.now(); s.wait > 0 && left > 0 {
-			time.Sleep(min(s.wait, time.Duration(left)))
-		}
-	}
-	finish(&u.finished)
-}
-
-func (u *user) step(s *step) (int, error) {
-	r, err := s.request(u.vars)
-	if err != nil {
-		return 0, err
-	}
-	for _, c := range u.jar.Cookies(r.URL) {
-		r.AddCookie(c)
-	}
-	code, header, err := u.send(r, s.Contains != "" || len(s.Save) > 0)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", s.Name, err)
-	}
-	if len(header["Set-Cookie"]) > 0 {
-		u.jar.SetCookies(r.URL, (&http.Response{Header: header}).Cookies())
-	}
-	return code, s.check(code, header, u.body.Bytes(), u.vars)
-}
-
-func (e *engine) flowSummary() *flowSummary {
-	var sum flowCounts
-	sum.steps = make([]stepCounts, len(e.flow))
-	for _, s := range e.shards {
-		sum.time.merge(&s.time)
-		sum.finished += s.finished
-		sum.failed += s.flowCounts.failed
-		sum.cut += s.cut
-		for i := range s.steps {
-			sum.steps[i].lat.merge(&s.steps[i].lat)
-			sum.steps[i].failed += s.steps[i].failed
-		}
-	}
-	f := &flowSummary{Finished: sum.finished, Failed: sum.failed, Cut: sum.cut, TimeMs: percentiles(&sum.time)}
-	for i := range sum.steps {
-		c := &sum.steps[i]
-		f.Steps = append(f.Steps, stepSummary{e.flow[i].Name, int(c.lat.n), c.failed, percentiles(&c.lat)})
-	}
-	return f
 }
