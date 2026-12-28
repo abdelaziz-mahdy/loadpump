@@ -325,3 +325,34 @@ func TestRejectsBadFlows(t *testing.T) {
 		}
 	}
 }
+
+// Too slow from the start: it must stop long before the end. Slow for less
+// than 1% of the requests: it must not stop, and the p99 must be under.
+func TestGiveUp(t *testing.T) {
+	both(t, func(t *testing.T, run engineFunc) {
+		for _, c := range []struct {
+			every, code int
+			stops       bool
+		}{{1, 200, true}, {20, 200, true}, {125, 200, false}, {20, 500, true}, {125, 500, false}} {
+			var n atomic.Int64
+			cfg := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+				if n.Add(1)%int64(c.every) == 0 {
+					if c.code == 200 {
+						time.Sleep(60 * time.Millisecond)
+					}
+					w.WriteHeader(c.code)
+				}
+			}, target{Method: "GET", URL: "/"})
+			cfg.rate, cfg.duration = 1000, int64(2*time.Second)
+			cfg.giveUp = &giveUp{limit: int64(50 * time.Millisecond), allowed: 20}
+			s := run(cfg, 200, 2)
+			bad := s.LatencyMs["p99"] >= 50 || float64(s.Requests-s.Success) > 0.01*float64(s.Requests)
+			if stopped := s.StoppedS > 0; stopped != c.stops || bad != c.stops {
+				t.Errorf("%+v: %+v", c, s)
+			}
+			if c.stops && (s.StoppedS > 1.2 || s.Requests > 1300) || !c.stops && s.Requests != 2000 {
+				t.Errorf("%+v: stopped after %v s and %d requests", c, s.StoppedS, s.Requests)
+			}
+		}
+	})
+}

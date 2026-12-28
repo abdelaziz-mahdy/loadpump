@@ -66,6 +66,7 @@ func fast(cfg config, conns, workers int) summary {
 	wg.Wait()
 	s := summarize(all)
 	s.Engine = "fast"
+	s.stopped(cfg.giveUp, all[0].start)
 	for _, w := range ws {
 		s.Connections += len(w.conns)
 	}
@@ -101,6 +102,7 @@ type worker struct {
 	to     syscall.Sockaddr
 	family int
 	view   *view // for -live
+	had    seen  // by -give-up-over
 	id     int
 	conns  []*conn
 	free   []int // idle connections, last used first
@@ -163,6 +165,9 @@ func (w *worker) run() {
 			sweep = now
 			if w.view != nil {
 				w.view.put(&w.stats)
+			}
+			if w.giveUp.check(&w.stats, &w.had, now) && now < end {
+				end, over = now, true
 			}
 			for i, c := range w.conns {
 				if (c.state == waiting || c.state == connecting) && now-c.sent > w.timeout {

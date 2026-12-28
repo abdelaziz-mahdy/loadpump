@@ -84,6 +84,7 @@ type summary struct {
 	BytesOut    float64            `json:"bytes_out"`
 	SpanS       float64            `json:"span_s"`
 	Connections int                `json:"connections"`
+	StoppedS    float64            `json:"stopped_s,omitempty"` // -give-up-over ended the run here
 	PerSecond   []perSecond        `json:"per_second"`
 	Flow        *flowSummary       `json:"flow,omitempty"`
 }
@@ -139,7 +140,17 @@ func summarize(all []*stats) summary {
 	return s
 }
 
+func (s *summary) stopped(g *giveUp, start int64) {
+	if g != nil && g.at.Load() != 0 {
+		s.StoppedS = float64(g.at.Load()-start) / 1e9
+	}
+}
+
 func (s summary) print(w io.Writer, seconds float64) {
+	if s.StoppedS > 0 {
+		seconds = s.StoppedS
+		fmt.Fprintf(w, "gave up     after %.1f s: too many slow or failed requests\n", seconds)
+	}
 	fmt.Fprintf(w, "requests    %d in %.1f s, %.0f a second\n", s.Requests, seconds, float64(s.Requests)/seconds)
 	fmt.Fprintf(w, "failed      %d\n", s.Requests-s.Success+s.RPCFailed)
 	if s.Unsent > 0 {

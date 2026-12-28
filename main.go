@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -42,6 +43,7 @@ type config struct {
 	timeout  int64
 	needle   []byte
 	live     io.Writer // nil = off
+	giveUp   *giveUp   // nil = never
 
 	targets []target
 	flow    []*step // set = run these in order instead of targets
@@ -188,6 +190,7 @@ func main() {
 	must := flag.String("body-must-contain", "", "count 2xx replies without this text as failed")
 	asJSON := flag.Bool("json", false, "print the full result as JSON")
 	showLive := flag.Bool("live", false, "print a line a second while it runs")
+	limit := flag.Duration("give-up-over", 0, "with a rate: stop as soon as the p99 is sure to end above this, or 1% to fail")
 	http2 := flag.Bool("http2", false, "speak HTTP/2, also to http:// addresses")
 	streams := flag.Int("streams", 1, "with -http2: requests at once on each connection")
 	insecure := flag.Bool("insecure", false, "accept any HTTPS certificate")
@@ -226,6 +229,16 @@ func main() {
 			fail(err)
 		}
 		cfg.plan, cfg.rate, cfg.duration = p, p.peak(), p.length()
+	}
+	if *limit != 0 {
+		if *limit < 0 || cfg.rate == 0 || cfg.flow != nil {
+			fail("-give-up-over is a time above 0, and needs -rate or -stages, without -flow")
+		}
+		planned := cfg.rate * float64(cfg.duration) / 1e9
+		if n := len(cfg.plan); n > 0 {
+			planned = cfg.plan[n-1].first + cfg.plan[n-1].requests()
+		}
+		cfg.giveUp = &giveUp{limit: int64(*limit), allowed: int64(math.Ceil(planned / 100))}
 	}
 	if *showLive {
 		cfg.live = os.Stderr

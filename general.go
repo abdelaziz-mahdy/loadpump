@@ -38,7 +38,8 @@ type engine struct {
 
 // shard is the counts of some of the users. One each would be too much memory.
 type shard struct {
-	mu sync.Mutex
+	mu  sync.Mutex
+	had seen
 	stats
 	flowCounts
 	in, out atomic.Int64
@@ -108,6 +109,7 @@ func general(cfg config, conns, threads int) summary {
 	s := summarize(all)
 	s.Engine = "general"
 	s.Unsent = unsent
+	s.stopped(cfg.giveUp, e.start)
 	s.Connections = (len(e.users) + cfg.streams - 1) / cfg.streams
 	if cfg.flow != nil {
 		s.Flow = e.flowSummary()
@@ -149,7 +151,14 @@ func (e *engine) open(limit int) (unsent int) {
 		return e.start + int64(float64(n)*1e9/e.rate)
 	}
 	n := 0
+	looked := e.start
 	for ; due(n) < e.end; n++ {
+		if now := e.now(); now-looked > int64(100*time.Millisecond) {
+			looked = now
+			if e.hopeless(now) {
+				break
+			}
+		}
 		at := due(n)
 		for now := e.now(); now < at; now = e.now() {
 			sleep(min(at-now, int64(time.Millisecond)))
@@ -161,6 +170,12 @@ func (e *engine) open(limit int) (unsent int) {
 					unsent++
 				}
 				break
+			}
+			if now := e.now(); now-looked > int64(100*time.Millisecond) {
+				looked = now
+				if e.hopeless(now) {
+					break
+				}
 			}
 			sleep(int64(50 * time.Microsecond))
 		}
@@ -175,6 +190,15 @@ func (e *engine) open(limit int) (unsent int) {
 		close(u.work)
 	}
 	return unsent
+}
+
+func (e *engine) hopeless(now int64) (stop bool) {
+	for _, s := range e.shards {
+		s.mu.Lock()
+		stop = e.giveUp.check(&s.stats, &s.had, now)
+		s.mu.Unlock()
+	}
+	return stop
 }
 
 // take is a user with nothing to do, or nil if there is none left.
