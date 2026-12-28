@@ -81,9 +81,6 @@ func http2Config(t *testing.T, tls bool, streams int, h http.HandlerFunc, target
 		x.URL = srv.URL + x.URL
 		cfg.targets = append(cfg.targets, x)
 	}
-	if _, err := prepare(&cfg); err != nil {
-		t.Fatal(err)
-	}
 	return cfg
 }
 

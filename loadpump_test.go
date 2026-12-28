@@ -91,20 +91,27 @@ func serve(t testing.TB, h http.HandlerFunc, targets ...target) config {
 	if err := load(&b, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepare(&cfg); err != nil {
-		t.Fatal(err)
-	}
 	return cfg
 }
 
 type engineFunc func(config, int, int) summary
 
+func must(t testing.TB, run func(config, int, int) (summary, error)) engineFunc {
+	return func(cfg config, conns, threads int) summary {
+		s, err := run(cfg, conns, threads)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+}
+
 // both runs a test on each engine: they must agree on everything but speed.
 func both(t *testing.T, f func(t *testing.T, run engineFunc)) {
 	if noFast == "" {
-		t.Run("fast", func(t *testing.T) { f(t, fast) })
+		t.Run("fast", func(t *testing.T) { f(t, must(t, fast)) })
 	}
-	t.Run("general", func(t *testing.T) { f(t, general) })
+	t.Run("general", func(t *testing.T) { f(t, must(t, general)) })
 }
 
 func TestOpenLoopSendsTheRate(t *testing.T) {
@@ -231,9 +238,6 @@ func TestRefused(t *testing.T) {
 	both(t, func(t *testing.T, run engineFunc) {
 		cfg := config{targets: []target{{Method: "GET", URL: "http://" + l.Addr().String()}}, streams: 1,
 			duration: int64(300 * time.Millisecond), timeout: int64(time.Second)}
-		if _, err := prepare(&cfg); err != nil {
-			t.Fatal(err)
-		}
 		begin := time.Now()
 		s := run(cfg, 8, 2)
 		if s.Requests == 0 || s.Success != 0 || time.Since(begin) > 2*time.Second || s.Errors["connect: connection refused"] == 0 && runtime.GOOS != "windows" {

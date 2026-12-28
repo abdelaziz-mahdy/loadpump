@@ -19,7 +19,7 @@ func TestNoSockets(t *testing.T) {
 	syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low)
 	defer syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old)
 	cfg.duration = int64(300 * time.Millisecond)
-	s := fast(cfg, 64, 1)
+	s := must(t, fast)(cfg, 64, 1)
 	if s.Success == s.Requests {
 		t.Fatalf("expected failures: %+v", s)
 	}

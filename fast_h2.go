@@ -72,7 +72,7 @@ func (w *worker) h2Send(i int) {
 		w.h2.onLink = append(w.h2.onLink, nil)
 		w.h2.streams = append(w.h2.streams, 0)
 	}
-	k := i / w.config.streams
+	k := i / w.streams
 	for len(w.h2.home) <= k {
 		w.h2.home = append(w.h2.home, nil)
 	}
@@ -101,7 +101,7 @@ func (w *worker) h2Mark(l *link) {
 // requests at once it takes, that is 100: the standard asks for no less.
 func (w *worker) h2Dial() *link {
 	size := 16
-	for size < 2*w.config.streams {
+	for size < 2*w.streams {
 		size *= 2
 	}
 	l := &link{next: 1, slots: make([]slot, size), most: 100, window: defaultWindow, each: defaultWindow,

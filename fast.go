@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"net"
+	"net/url"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -36,10 +37,64 @@ type conn struct {
 
 const noFast = ""
 
+// setup is a config made ready to send.
+type setup struct {
+	config
+	addr    *net.TCPAddr
+	tls     *tls.Config // nil = plain HTTP
+	reqs    [][]byte
+	reqs2   []*h2Request // in place of reqs with http2
+	isGet   []bool
+	conns   int // this worker's: exact in a closed loop, the most in an open one
+	workers int
+}
+
+func prepare(cfg config) (*setup, error) {
+	s := &setup{config: cfg}
+	var first *url.URL
+	for _, t := range cfg.targets {
+		u, err := checkURL(t.URL)
+		if err != nil {
+			return nil, err
+		}
+		if first == nil {
+			first = u
+		}
+		if cfg.http2 {
+			s.reqs2 = append(s.reqs2, wire2(t, u))
+		} else {
+			s.reqs = append(s.reqs, wire(t, u))
+		}
+		s.isGet = append(s.isGet, t.Method == "GET")
+	}
+	port := first.Port()
+	if port == "" {
+		port = "80"
+		if first.Scheme == "https" {
+			port = "443"
+		}
+	}
+	if first.Scheme == "https" {
+		proto := "http/1.1"
+		if cfg.http2 {
+			proto = "h2"
+		}
+		s.tls = &tls.Config{ServerName: first.Hostname(), InsecureSkipVerify: cfg.insecure,
+			DynamicRecordSizingDisabled: true, NextProtos: []string{proto}, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
+	}
+	var err error
+	s.addr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(first.Hostname(), port))
+	return s, err
+}
+
 // fast is the engine for one host. Each thread has its own
 // poller and connections, requests are built once up front, and replies are
 // parsed only as far as the result needs.
-func fast(cfg config, conns, workers int) summary {
+func fast(config config, conns, workers int) (summary, error) {
+	cfg, err := prepare(config)
+	if err != nil {
+		return summary{}, err
+	}
 	// The run allocates next to nothing, and threads that sit in raw system
 	// calls would hold up a collection.
 	runtime.GC()
@@ -61,9 +116,9 @@ func fast(cfg config, conns, workers int) summary {
 	}
 	var wg sync.WaitGroup
 	for i := range ws {
-		c := cfg
+		c := *cfg
 		c.conns = share(conns, workers, i) * cfg.streams
-		ws[i] = &worker{config: &c, id: i, begin: begin}
+		ws[i] = &worker{setup: &c, id: i, begin: begin}
 		all[i] = &ws[i].stats
 		all[i].start = int64(20 * time.Millisecond)
 		if l != nil {
@@ -82,7 +137,7 @@ func fast(cfg config, conns, workers int) summary {
 			s.Connections += len(w.conns)
 		}
 	}
-	return s
+	return s, nil
 }
 
 func share(total, workers, id int) int {
@@ -108,7 +163,7 @@ func sockaddr(a *net.TCPAddr) (syscall.Sockaddr, int) {
 // worker is one thread: its own poller, connections and counters, so threads
 // share nothing while the load runs.
 type worker struct {
-	*config
+	*setup
 	stats
 	poller
 	to     syscall.Sockaddr
@@ -143,7 +198,7 @@ func (w *worker) run() {
 		for w.now() < w.start {
 			time.Sleep(time.Millisecond)
 		}
-		for range w.config.conns {
+		for range w.setup.conns {
 			w.send(w.now())
 		}
 	}
@@ -167,7 +222,7 @@ func (w *worker) run() {
 					wait = min(wait, due-now)
 					break
 				}
-				if len(w.free) == 0 && w.busy >= w.config.conns {
+				if len(w.free) == 0 && w.busy >= w.setup.conns {
 					break // all in use: fall behind, and send fewer
 				}
 				w.send(due)
@@ -211,7 +266,7 @@ func (w *worker) run() {
 		// Only nap when the last look found nothing: replies that come back
 		// faster than a nap would otherwise wait for the end of one.
 		if n == 0 && (w.owed == 0 || now >= end) {
-			sleep(wait)
+			pause(wait)
 		}
 		if w.tls != nil && w.shaken.n.Load() > 0 {
 			w.pickUp()
@@ -271,7 +326,7 @@ func (w *worker) send(due int64) {
 		i = w.free[n-1]
 		w.free = w.free[:n-1]
 	} else {
-		for j := len(w.conns) - 1; j >= 0 && len(w.conns) >= w.config.conns; j-- {
+		for j := len(w.conns) - 1; j >= 0 && len(w.conns) >= w.setup.conns; j-- {
 			if w.conns[j].state == closed {
 				i = j
 				break

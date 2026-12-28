@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
-	"net/url"
 	"regexp"
 	"runtime"
 	"strings"
@@ -78,12 +76,12 @@ type job struct {
 
 func (e *engine) now() int64 { return int64(time.Since(e.begin)) }
 
-func general(cfg config, conns, threads int) summary {
+func general(cfg config, conns, threads int) (summary, error) {
 	runtime.GOMAXPROCS(threads + 1)
 	e := &engine{config: cfg, begin: time.Now(), start: int64(20 * time.Millisecond), sessions: tls.NewLRUClientSessionCache(0)}
 	e.end = e.start + cfg.duration
 	for _, t := range cfg.targets {
-		e.reqs = append(e.reqs, t.request())
+		e.reqs = append(e.reqs, request(t))
 	}
 	limit := conns * cfg.streams
 	for range min(threads, limit) {
@@ -127,7 +125,7 @@ func general(cfg config, conns, threads int) summary {
 	for _, u := range e.users {
 		u.rt.CloseIdleConnections()
 	}
-	return s
+	return s, nil
 }
 
 // closed keeps every user busy until the end.
@@ -171,7 +169,7 @@ func (e *engine) open(limit int) (unsent int) {
 		}
 		at := due(n)
 		for now := e.now(); now < at; now = e.now() {
-			sleep(min(at-now, int64(time.Millisecond)))
+			pause(min(at-now, int64(time.Millisecond)))
 		}
 		u := e.take(limit)
 		for ; u == nil; u = e.take(limit) {
@@ -187,7 +185,7 @@ func (e *engine) open(limit int) (unsent int) {
 					break
 				}
 			}
-			sleep(int64(50 * time.Microsecond))
+			pause(int64(50 * time.Microsecond))
 		}
 		if u == nil {
 			break
@@ -301,33 +299,6 @@ func (c *counted) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// request is t as Go's client takes it. The address was checked before.
-func (t target) request() *http.Request {
-	u, err := url.Parse(t.URL)
-	if err != nil {
-		panic(err)
-	}
-	r := &http.Request{Method: t.Method, URL: u, Host: u.Host, Header: http.Header{"User-Agent": {"loadpump"}},
-		ContentLength: int64(len(t.Body))}
-	own := http.Header{}
-	for k, vs := range t.Header {
-		for _, v := range vs {
-			own.Add(k, v)
-		}
-	}
-	for k, vs := range own {
-		if k == "Host" {
-			r.Host = vs[0]
-		} else {
-			r.Header[k] = vs
-		}
-	}
-	if len(t.Body) > 0 {
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(t.Body)), nil }
-	}
-	return r
-}
-
 func (u *user) do(j job) {
 	if u.flow != nil {
 		u.run(j)
@@ -397,20 +368,4 @@ func reason(err error) string {
 		return "connection closed before the reply ended"
 	}
 	return streamID.ReplaceAllString(err.Error(), "stream")
-}
-
-// plain is the body as the app meant it: unpacked when it is gzip.
-func plain(b []byte) []byte {
-	if len(b) < 2 || b[0] != 0x1f || b[1] != 0x8b {
-		return b
-	}
-	zr, err := gzip.NewReader(bytes.NewReader(b))
-	if err != nil {
-		return b
-	}
-	out, err := io.ReadAll(zr)
-	if err != nil {
-		return b
-	}
-	return out
 }
