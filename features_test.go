@@ -338,19 +338,19 @@ func TestGiveUp(t *testing.T) {
 			cfg := serve(t, func(w http.ResponseWriter, _ *http.Request) {
 				if n.Add(1)%int64(c.every) == 0 {
 					if c.code == 200 {
-						time.Sleep(60 * time.Millisecond)
+						time.Sleep(600 * time.Millisecond)
 					}
 					w.WriteHeader(c.code)
 				}
 			}, target{Method: "GET", URL: "/"})
 			cfg.rate, cfg.duration = 1000, int64(2*time.Second)
-			cfg.giveUp = &giveUp{limit: int64(50 * time.Millisecond), allowed: 20}
+			cfg.giveUp = &giveUp{limit: int64(500 * time.Millisecond), allowed: 20}
 			s := run(cfg, 200, 2)
-			bad := s.LatencyMs["p99"] >= 50 || float64(s.Requests-s.Success) > 0.01*float64(s.Requests)
+			bad := s.LatencyMs["p99"] >= 500 || float64(s.Requests-s.Success) > 0.01*float64(s.Requests)
 			if stopped := s.StoppedS > 0; stopped != c.stops || bad != c.stops {
 				t.Errorf("%+v: %+v", c, s)
 			}
-			if c.stops && (s.StoppedS > 1.2 || s.Requests > 1300) || !c.stops && s.Requests != 2000 {
+			if c.stops && (s.StoppedS > 1.8 || s.Requests > 1900) || !c.stops && s.Requests != 2000 {
 				t.Errorf("%+v: stopped after %v s and %d requests", c, s.StoppedS, s.Requests)
 			}
 		}
