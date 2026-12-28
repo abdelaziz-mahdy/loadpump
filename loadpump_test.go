@@ -271,3 +271,28 @@ func TestRejectsWhatItCannotDo(t *testing.T) {
 		}
 	}
 }
+
+// A body sent in several chunks is kept without the framing between them.
+func TestKeptBodyIsUnchunked(t *testing.T) {
+	var z bytes.Buffer
+	w := gzip.NewWriter(&z)
+	w.Write([]byte("all good here"))
+	w.Close()
+	b := z.String()
+	wire := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+	for _, c := range []string{b[:10], b[10:25], b[25:]} {
+		wire += fmt.Sprintf("%X\r\n%s\r\n", len(c), c)
+	}
+	wire += "0\r\n\r\n"
+	for step := 1; step <= len(wire); step++ { // however the bytes arrive
+		r := reply{keep: true}
+		for i := 0; i < len(wire); i += step {
+			if err := r.feed([]byte(wire[i:min(i+step, len(wire))])); err != nil {
+				t.Fatal(step, err)
+			}
+		}
+		if r.state != done || string(plain(r.body)) != "all good here" {
+			t.Fatalf("step %d: state %d, body %q", step, r.state, plain(r.body))
+		}
+	}
+}

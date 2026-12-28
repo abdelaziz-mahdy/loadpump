@@ -68,7 +68,11 @@ func (r *reply) feed(b []byte) error {
 		case inBody, inChunkData:
 			n := min(int64(len(b)), r.left)
 			if r.keep {
-				r.body = append(r.body, b[:n]...)
+				data := n
+				if r.state == inChunkData {
+					data = min(n, max(r.left-2, 0)) // not the CRLF
+				}
+				r.body = append(r.body, b[:data]...)
 			}
 			b, r.left = b[n:], r.left-n
 			if r.left == 0 {
