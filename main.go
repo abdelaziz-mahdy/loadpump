@@ -1,9 +1,9 @@
 // Command loadpump is an HTTP load generator built to cost as little processor
 // time a request as it can, so the server and not the tool sets the result.
 //
-// It has two engines. The fast one (fast.go) speaks HTTP/1.1 to one host over
-// raw sockets, with or without TLS. The general one (general.go) is Go's own
-// HTTP client, and does the rest: HTTP/2, several hosts, flows, and Windows.
+// It has two engines. The fast one (fast.go) speaks HTTP/1.1 and HTTP/2 to one
+// host over raw sockets, with or without TLS. The general one (general.go) is
+// Go's own HTTP client, and does the rest: several hosts, flows, and Windows.
 //
 // Two modes: -rate N sends on a fixed schedule whatever the replies do (open
 // loop); -rate 0 keeps -conns requests in flight (closed loop). Latency counts
@@ -53,13 +53,13 @@ type config struct {
 	addr    *net.TCPAddr
 	tls     *tls.Config // nil = plain HTTP
 	reqs    [][]byte
+	reqs2   []*h2Request // in place of reqs with http2
 	isGet   []bool
 	conns   int // this worker's: exact in a closed loop, the most in an open one
 	workers int
 
-	// The general engine's.
 	http2    bool
-	streams  int
+	streams  int // requests at once on a connection
 	insecure bool
 }
 
@@ -151,8 +151,6 @@ func prepare(cfg *config) (why string, err error) {
 		return noFast, nil
 	case cfg.flow != nil:
 		return "the fast engine does not run flows", nil
-	case cfg.http2:
-		return "the fast engine does not speak HTTP/2", nil
 	}
 	var first *url.URL
 	for _, t := range cfg.targets {
@@ -166,7 +164,14 @@ func prepare(cfg *config) (why string, err error) {
 		if u.Host != first.Host || u.Scheme != first.Scheme {
 			return "the fast engine sends to one host only", nil
 		}
-		cfg.reqs = append(cfg.reqs, wire(t, u))
+		if cfg.http2 && len(t.Body) > defaultWindow {
+			return "the fast engine sends no body over 64 KB on HTTP/2", nil
+		}
+		if cfg.http2 {
+			cfg.reqs2 = append(cfg.reqs2, wire2(t, u))
+		} else {
+			cfg.reqs = append(cfg.reqs, wire(t, u))
+		}
 		cfg.isGet = append(cfg.isGet, t.Method == "GET")
 	}
 	port := first.Port()
@@ -177,8 +182,12 @@ func prepare(cfg *config) (why string, err error) {
 		}
 	}
 	if first.Scheme == "https" {
+		proto := "http/1.1"
+		if cfg.http2 {
+			proto = "h2"
+		}
 		cfg.tls = &tls.Config{ServerName: first.Hostname(), InsecureSkipVerify: cfg.insecure,
-			NextProtos: []string{"http/1.1"}, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
+			DynamicRecordSizingDisabled: true, NextProtos: []string{proto}, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
 	}
 	cfg.addr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(first.Hostname(), port))
 	return "", err

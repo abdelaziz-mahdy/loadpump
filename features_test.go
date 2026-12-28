@@ -135,13 +135,13 @@ func TestHTTPS(t *testing.T) {
 				fmt.Fprint(w, "ok")
 			})
 			for name, run := range map[string]engineFunc{"fast": fast, "general": general} {
-				if name == "fast" && (http2 || noFast != "") {
+				if name == "fast" && noFast != "" {
 					continue
 				}
 				conns.Store(0)
 				cfg := config{targets: []target{{Method: "POST", URL: srv.URL + "/n", Body: []byte("note"), Header: map[string][]string{"X-A": {"b"}}}},
 					http2: http2, streams: 1, rate: 1000, duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
-				if why, err := prepare(&cfg); (why == "") != (!http2 && noFast == "") || err != nil {
+				if why, err := prepare(&cfg); why != noFast || err != nil {
 					t.Fatal("the wrong engine took it:", why, err)
 				}
 				s := run(cfg, 20, 2)
@@ -221,10 +221,17 @@ func TestStreams(t *testing.T) {
 	})
 	cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, http2: true, streams: 10,
 		duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
-	s := general(cfg, 4, 2)
-	if s.Success != s.Requests || most.Load() != 40 || conns.Load() != 4 || s.Connections != 4 {
-		t.Fatalf("at once %d, connections %d, %+v", most.Load(), conns.Load(), s)
-	}
+	both(t, func(t *testing.T, run engineFunc) {
+		most.Store(0)
+		conns.Store(0)
+		if _, err := prepare(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		s := run(cfg, 4, 2)
+		if s.Success != s.Requests || most.Load() != 40 || conns.Load() != 4 || s.Connections != 4 {
+			t.Fatalf("at once %d, connections %d, %+v", most.Load(), conns.Load(), s)
+		}
+	})
 }
 
 func TestPlainHTTP2(t *testing.T) {
@@ -240,9 +247,14 @@ func TestPlainHTTP2(t *testing.T) {
 	defer srv.Close()
 	cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, http2: true, streams: 1, rate: 500,
 		duration: int64(time.Second), timeout: int64(time.Second)}
-	if s := general(cfg, 10, 2); s.Success != 500 || wrong.Load() != 0 {
-		t.Fatalf("wrong %d, %+v", wrong.Load(), s)
-	}
+	both(t, func(t *testing.T, run engineFunc) {
+		if _, err := prepare(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		if s := run(cfg, 10, 2); s.Success != 500 || wrong.Load() != 0 {
+			t.Fatalf("wrong %d, %+v", wrong.Load(), s)
+		}
+	})
 }
 
 // A server without HTTP/2 must be an error, not a quiet HTTP/1.1.
@@ -254,9 +266,14 @@ func TestNoHTTP2(t *testing.T) {
 	defer srv.Close()
 	cfg := config{targets: []target{{Method: "GET", URL: srv.URL}}, http2: true, streams: 1, rate: 50, insecure: true,
 		duration: int64(time.Second), timeout: int64(time.Second)}
-	if s := general(cfg, 10, 2); s.Success != 0 || s.Requests != 50 || len(s.Errors) > 2 {
-		t.Fatalf("%+v", s)
-	}
+	both(t, func(t *testing.T, run engineFunc) {
+		if _, err := prepare(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		if s := run(cfg, 10, 2); s.Success != 0 || s.Requests != 50 || len(s.Errors) > 2 {
+			t.Fatalf("%+v", s)
+		}
+	})
 }
 
 func TestTwoHosts(t *testing.T) {

@@ -36,7 +36,7 @@ type conn struct {
 
 const noFast = ""
 
-// fast is the engine for HTTP/1.1 to one host. Each thread has its own
+// fast is the engine for one host. Each thread has its own
 // poller and connections, requests are built once up front, and replies are
 // parsed only as far as the result needs.
 func fast(cfg config, conns, workers int) summary {
@@ -62,7 +62,7 @@ func fast(cfg config, conns, workers int) summary {
 	var wg sync.WaitGroup
 	for i := range ws {
 		c := cfg
-		c.conns = share(conns, workers, i)
+		c.conns = share(conns, workers, i) * cfg.streams
 		ws[i] = &worker{config: &c, id: i, begin: begin}
 		all[i] = &ws[i].stats
 		all[i].start = int64(20 * time.Millisecond)
@@ -76,7 +76,11 @@ func fast(cfg config, conns, workers int) summary {
 	s.Engine = "fast"
 	s.stopped(cfg.giveUp, all[0].start)
 	for _, w := range ws {
-		s.Connections += len(w.conns)
+		if cfg.http2 {
+			s.Connections += len(w.h2.home)
+		} else {
+			s.Connections += len(w.conns)
+		}
 	}
 	return s
 }
@@ -112,6 +116,7 @@ type worker struct {
 	view   *view // for -live
 	had    seen  // by -give-up-over
 	shaken shaken
+	h2     h2
 	id     int
 	conns  []*conn
 	free   []int // idle connections, last used first
@@ -132,6 +137,7 @@ func (w *worker) run() {
 		panic(err)
 	}
 	w.to, w.family = sockaddr(w.addr)
+	w.h2.hello = h2Hello()
 	end := w.start + w.duration
 	if w.rate == 0 {
 		for w.now() < w.start {
@@ -178,8 +184,14 @@ func (w *worker) run() {
 			if w.giveUp.check(&w.stats, &w.had, now) && now < end {
 				end, over = now, true
 			}
+			if w.http2 {
+				w.h2Sweep(now)
+			}
 			for i, c := range w.conns {
 				if (c.state == waiting || c.state == connecting) && now-c.sent > w.timeout {
+					if w.http2 {
+						w.h2Cancel(i)
+					}
 					w.fail(i, "timeout")
 				}
 			}
@@ -193,6 +205,9 @@ func (w *worker) run() {
 			w.owed--
 			w.send(now)
 		}
+		if w.http2 {
+			w.h2Flush()
+		}
 		// Only nap when the last look found nothing: replies that come back
 		// faster than a nap would otherwise wait for the end of one.
 		if n == 0 && (w.owed == 0 || now >= end) {
@@ -203,15 +218,24 @@ func (w *worker) run() {
 		}
 		n = w.look()
 		for k := range n {
-			w.event(w.poller.conn(k))
+			if i := w.poller.conn(k); w.http2 {
+				w.h2Event(i)
+			} else {
+				w.event(i)
+			}
 		}
 	}
 	for w.rate > 0 && w.due(w.next) < end {
 		w.next++
 		w.unsent++
 	}
+	for _, l := range w.h2.links {
+		if l != nil && l.fd >= 0 && l.state != shaking {
+			syscall.Close(l.fd)
+		}
+	}
 	for _, c := range w.conns {
-		if c.state != closed {
+		if c.state != closed && !w.http2 {
 			syscall.Close(c.fd)
 		}
 	}
@@ -239,7 +263,7 @@ const nap = int64(20 * time.Microsecond)
 
 // send puts the next request on an idle connection, or on a new one.
 func (w *worker) send(due int64) {
-	req := (w.next*w.workers + w.id) % len(w.reqs)
+	req := (w.next*w.workers + w.id) % len(w.isGet)
 	w.next++
 	w.busy++
 	i := -1
@@ -260,7 +284,9 @@ func (w *worker) send(due int64) {
 	}
 	c := w.conns[i]
 	c.req, c.due, c.sent, c.retry = req, due, w.now(), false
-	if c.state == idle {
+	if w.http2 {
+		w.h2Send(i)
+	} else if c.state == idle {
 		w.write(i)
 	} else {
 		w.dial(i)
@@ -383,7 +409,10 @@ func (w *worker) lost(i int, why string) {
 
 func (w *worker) drop(i int) {
 	c := w.conns[i]
-	if c.state != closed {
+	if w.http2 {
+		w.h2Forget(i)
+		c.state = closed
+	} else if c.state != closed {
 		syscall.Close(c.fd)
 		c.state = closed
 		w.wireBytes(c)
@@ -411,7 +440,7 @@ func (w *worker) finish(i int) {
 	}
 	if c.tls != nil {
 		w.wireBytes(c)
-	} else {
+	} else if !w.http2 {
 		w.in += c.r.size
 	}
 	w.record(c, ok)

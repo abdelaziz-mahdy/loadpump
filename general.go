@@ -29,11 +29,21 @@ type engine struct {
 	reqs       []*http.Request // the targets, ready to send
 	shards     []*shard
 	sessions   tls.ClientSessionCache
+	opened     peak // connections; Go adds some when an HTTP/2 server takes fewer requests on one than -streams
 
 	mu    sync.Mutex
 	users []*user
 	free  []*user // last used first, so a low rate needs few connections
 	wg    sync.WaitGroup
+}
+
+// peak counts what is open now, and the most that was.
+type peak struct{ now, most atomic.Int64 }
+
+func (p *peak) add(n int64) {
+	v := p.now.Add(n)
+	for m := p.most.Load(); v > m && !p.most.CompareAndSwap(m, v); m = p.most.Load() {
+	}
 }
 
 // shard is the counts of some of the users. One each would be too much memory.
@@ -110,7 +120,7 @@ func general(cfg config, conns, threads int) summary {
 	s.Engine = "general"
 	s.Unsent = unsent
 	s.stopped(cfg.giveUp, e.start)
-	s.Connections = (len(e.users) + cfg.streams - 1) / cfg.streams
+	s.Connections = int(e.opened.most.Load())
 	if cfg.flow != nil {
 		s.Flow = e.flowSummary()
 	}
@@ -253,7 +263,8 @@ func (e *engine) transport(s *shard) *http.Transport {
 			if err != nil {
 				return nil, err
 			}
-			return &counted{c, s}, nil
+			e.opened.add(1)
+			return &counted{Conn: c, s: s, open: &e.opened}, nil
 		},
 	}
 	if e.http2 {
@@ -268,7 +279,14 @@ func (e *engine) transport(s *shard) *http.Transport {
 // counted counts the bytes on the wire, encryption and all.
 type counted struct {
 	net.Conn
-	s *shard
+	s    *shard
+	open *peak
+	once sync.Once
+}
+
+func (c *counted) Close() error {
+	c.once.Do(func() { c.open.add(-1) })
+	return c.Conn.Close()
 }
 
 func (c *counted) Read(b []byte) (int, error) {
