@@ -1,0 +1,3 @@
+{"name":"login","method":"POST","url":"http://lp-server:8000/login","json":{"name":"user{{user}}"},"save":{"token":"token"},"once":true}
+{"name":"create","method":"POST","url":"http://lp-server:8000/items","header":{"Authorization":["Bearer {{token}}"]},"json":{"title":"turn {{turn}}"},"status":201,"save":{"item":"id"}}
+{"name":"read","url":"http://lp-server:8000/items/{{item}}","header":{"Authorization":["Bearer {{token}}"]},"status":200}
