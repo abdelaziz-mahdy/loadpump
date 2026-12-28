@@ -8,6 +8,7 @@ an otherwise idle machine; the README's numbers came from
     ./compare.py max --proto https     the same over HTTPS, or http2
     ./compare.py known      a server that takes 5 ms, and 50 ms for 2% of
                             requests, and counts them itself
+    ./compare.py flow       log in, then make an item and read it back, against k6
 """
 import argparse
 import json
@@ -63,6 +64,22 @@ def read_h2load(out):
     return int(re.search(r"(\d+) succeeded", out)[1]), None, None  # it reports no percentiles
 
 
+def read_k6(out):
+    m = json.loads(out)["metrics"]
+    d = m["http_req_duration"]
+    return m["http_reqs"]["count"] - m["http_req_failed"]["passes"], d["p(50)"], d["p(99)"]
+
+
+# The image each runs in, if not the one with all the others.
+IMAGES = {"loadpump": "loadpump", "k6": "grafana/k6:2.4.0"}
+
+
+def flows(conns, seconds):
+    k6 = f"k6 run -q --vus {conns} --duration {seconds}s --summary-trend-stats 'p(50),p(99)' --summary-export /tmp/o.json"
+    return {"loadpump": (f"loadpump -json -conns {conns} -duration {seconds}s -flow /compare/flow.jsonl", read_json),
+            "k6": (f"{k6} /compare/flow.js >&2; cat /tmp/o.json", read_k6)}
+
+
 def commands(url, rate, conns, seconds, threads, proto):
     c, s, t = conns, seconds, threads
     tls, h2 = proto != "http", proto == "http2"
@@ -88,7 +105,7 @@ def commands(url, rate, conns, seconds, threads, proto):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("test", choices=["max", "rate", "known"])
+    ap.add_argument("test", choices=["max", "rate", "known", "flow"])
     ap.add_argument("--proto", choices=["http", "https", "http2"], default="http", help="not for known")
     ap.add_argument("--rate", type=int, help="default 50000, or 2000 for known")
     ap.add_argument("--conns", type=int, default=128)
@@ -97,7 +114,7 @@ def main():
     ap.add_argument("--server-cpus", default="0-4")
     ap.add_argument("--tool-cpus", default="5-8")
     a = ap.parse_args()
-    rate = 0 if a.test == "max" else a.rate or (2000 if a.test == "known" else 50000)
+    rate = 0 if a.test in ("max", "flow") else a.rate or (2000 if a.test == "known" else 50000)
 
     for tag, args in {"loadpump": [str(HERE.parent)],
                       "loadpump-compare": ["-f", str(HERE / "tools.Dockerfile"), str(HERE)],
@@ -105,7 +122,7 @@ def main():
         r = sh("docker", "build", "-q", "-t", tag, *args)
         assert r.returncode == 0, r.stderr
 
-    known = a.test == "known"
+    known = a.test in ("known", "flow")  # on the server that counts
     cert = tempfile.mkdtemp()
     sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=lp-server",
        "-keyout", f"{cert}/key.pem", "-out", f"{cert}/cert.pem")
@@ -125,7 +142,8 @@ def main():
                   "http://lp-server:8000" + path).stdout
 
     rows = {}
-    tools = list(commands(url, rate, a.conns, a.seconds, cores(a.tool_cpus), a.proto).items())
+    tools = list((flows(a.conns, a.seconds) if a.test == "flow" else
+                  commands(url, rate, a.conns, a.seconds, cores(a.tool_cpus), a.proto)).items())
     try:
         for i in range(a.rounds):
             # Another tool goes first each round, so none always runs on a cool machine.
@@ -134,9 +152,9 @@ def main():
                 if known:
                     get("/count")  # resets it
                 before = server_cpu_us()
-                image = "loadpump" if name == "loadpump" else "loadpump-compare"
                 r = sh("docker", "run", "--rm", "--network", "lp-net", "--cpuset-cpus", a.tool_cpus, "--ulimit",
-                       "nofile=65536:65536", "--entrypoint", "sh", image, "-c", f"{cmd}; echo @@; cat /sys/fs/cgroup/cpu.stat")
+                       "nofile=65536:65536", "-v", f"{HERE}:/compare:ro", "--user", "0", "--entrypoint", "sh",
+                       IMAGES.get(name, "loadpump-compare"), "-c", f"{cmd}; echo @@; cat /sys/fs/cgroup/cpu.stat")
                 served = server_cpu_us() - before
                 out, _, stat = r.stdout.partition("@@")
                 try:

@@ -134,20 +134,79 @@ func TestHTTPS(t *testing.T) {
 				}
 				fmt.Fprint(w, "ok")
 			})
-			cfg := config{targets: []target{{Method: "POST", URL: srv.URL + "/n", Body: []byte("note"), Header: map[string][]string{"X-A": {"b"}}}},
-				http2: http2, streams: 1, rate: 1000, duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
-			if why, err := prepare(&cfg); why == "" || err != nil {
-				t.Fatal("the fast engine took it", err)
-			}
-			if s := general(cfg, 20, 2); s.Success != 1000 || wrong.Load() != 0 || conns.Load() > 20 {
-				t.Fatalf("wrong %d, connections %d, %+v", wrong.Load(), conns.Load(), s)
-			}
-			cfg.insecure = false
-			if s := general(cfg, 20, 2); s.Success != 0 {
-				t.Fatalf("trusted a certificate it should not: %+v", s)
+			for name, run := range map[string]engineFunc{"fast": fast, "general": general} {
+				if name == "fast" && (http2 || noFast != "") {
+					continue
+				}
+				conns.Store(0)
+				cfg := config{targets: []target{{Method: "POST", URL: srv.URL + "/n", Body: []byte("note"), Header: map[string][]string{"X-A": {"b"}}}},
+					http2: http2, streams: 1, rate: 1000, duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
+				if why, err := prepare(&cfg); (why == "") != (!http2 && noFast == "") || err != nil {
+					t.Fatal("the wrong engine took it:", why, err)
+				}
+				s := run(cfg, 20, 2)
+				if s.Success != 1000 || wrong.Load() != 0 || conns.Load() > 20 || s.BytesIn < 1000*40 {
+					t.Fatalf("%s: wrong %d, connections %d, %+v", name, wrong.Load(), conns.Load(), s)
+				}
+				cfg.rate, cfg.duration = 0, int64(300*time.Millisecond)
+				if s := run(cfg, 20, 2); s.Success != s.Requests || s.Success < 200 {
+					t.Fatalf("%s, closed loop: %+v", name, s)
+				}
+				cfg.insecure, cfg.rate = false, 100
+				if cfg.tls != nil {
+					cfg.tls.InsecureSkipVerify = false
+				}
+				if s := run(cfg, 20, 2); s.Success != 0 || s.Requests != 30 {
+					t.Fatalf("%s trusted a certificate it should not: %+v", name, s)
+				}
 			}
 		})
 	}
+}
+
+// What a TLS server may do to a connection: close it, break it off, send
+// replies over several records, or not answer the handshake.
+func TestTLSTrouble(t *testing.T) {
+	var n atomic.Int64
+	big := strings.Repeat("0123456789", 20_000)
+	srv, _ := secure(t, func(w http.ResponseWriter, _ *http.Request) {
+		switch n.Add(1) % 4 {
+		case 0:
+			fmt.Fprint(w, big, "good")
+		case 1:
+			w.Header().Set("Connection", "close")
+			fmt.Fprint(w, "good")
+		case 2:
+			panic(http.ErrAbortHandler)
+		case 3:
+			fmt.Fprint(w, "good")
+		}
+	})
+	both(t, func(t *testing.T, run engineFunc) {
+		cfg := config{targets: []target{{Method: "POST", URL: srv.URL}}, streams: 1, rate: 400, needle: []byte("good"),
+			duration: int64(time.Second), timeout: int64(5 * time.Second), insecure: true}
+		if _, err := prepare(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		if s := run(cfg, 50, 2); s.Requests != 400 || s.Success != 300 || s.RPCFailed != 0 || s.Codes["0"] != 100 {
+			t.Fatalf("%+v", s)
+		}
+	})
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	both(t, func(t *testing.T, run engineFunc) {
+		cfg := config{targets: []target{{Method: "GET", URL: "https://" + l.Addr().String()}}, streams: 1, rate: 20,
+			duration: int64(500 * time.Millisecond), timeout: int64(300 * time.Millisecond)}
+		if _, err := prepare(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		if s := run(cfg, 50, 2); s.Errors["timeout"] != 10 || s.Success != 0 {
+			t.Fatalf("%+v", s)
+		}
+	})
 }
 
 // -conns is connections and -streams the requests at once on each.

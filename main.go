@@ -1,9 +1,9 @@
 // Command loadpump is an HTTP load generator built to cost as little processor
 // time a request as it can, so the server and not the tool sets the result.
 //
-// It has two engines. The fast one (fast.go) speaks plain HTTP/1.1 to one host
-// over raw sockets. The general one (general.go) is Go's own HTTP client, and
-// does the rest: HTTPS, HTTP/2, several hosts, flows, and Windows.
+// It has two engines. The fast one (fast.go) speaks HTTP/1.1 to one host over
+// raw sockets, with or without TLS. The general one (general.go) is Go's own
+// HTTP client, and does the rest: HTTP/2, several hosts, flows, and Windows.
 //
 // Two modes: -rate N sends on a fixed schedule whatever the replies do (open
 // loop); -rate 0 keeps -conns requests in flight (closed loop). Latency counts
@@ -14,6 +14,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -50,6 +51,7 @@ type config struct {
 
 	// The fast engine's.
 	addr    *net.TCPAddr
+	tls     *tls.Config // nil = plain HTTP
 	reqs    [][]byte
 	isGet   []bool
 	conns   int // this worker's: exact in a closed loop, the most in an open one
@@ -161,10 +163,7 @@ func prepare(cfg *config) (why string, err error) {
 		if first == nil {
 			first = u
 		}
-		if u.Scheme != "http" {
-			return "the fast engine does not speak HTTPS", nil
-		}
-		if u.Host != first.Host {
+		if u.Host != first.Host || u.Scheme != first.Scheme {
 			return "the fast engine sends to one host only", nil
 		}
 		cfg.reqs = append(cfg.reqs, wire(t, u))
@@ -173,6 +172,13 @@ func prepare(cfg *config) (why string, err error) {
 	port := first.Port()
 	if port == "" {
 		port = "80"
+		if first.Scheme == "https" {
+			port = "443"
+		}
+	}
+	if first.Scheme == "https" {
+		cfg.tls = &tls.Config{ServerName: first.Hostname(), InsecureSkipVerify: cfg.insecure,
+			NextProtos: []string{"http/1.1"}, ClientSessionCache: tls.NewLRUClientSessionCache(0)}
 	}
 	cfg.addr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(first.Hostname(), port))
 	return "", err

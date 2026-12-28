@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"net"
 	"runtime"
 	"runtime/debug"
@@ -15,6 +16,7 @@ import (
 const (
 	idle = iota
 	connecting
+	shaking // up, with a TLS handshake going on
 	waiting // request sent, reply not complete
 	closed
 )
@@ -28,20 +30,26 @@ type conn struct {
 	used  bool  // has answered at least once
 	retry bool
 	r     reply
+	tls   *tls.Conn // nil = plain HTTP
+	sock  *sock     // under tls
 }
 
 const noFast = ""
 
-// fast is the engine for plain HTTP/1.1 to one host. Each thread has its own
+// fast is the engine for HTTP/1.1 to one host. Each thread has its own
 // poller and connections, requests are built once up front, and replies are
 // parsed only as far as the result needs.
 func fast(cfg config, conns, workers int) summary {
 	// The run allocates next to nothing, and threads that sit in raw system
 	// calls would hold up a collection.
 	runtime.GC()
-	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	workers = max(1, min(workers, conns))
-	runtime.GOMAXPROCS(workers + 1)
+	if cfg.tls == nil {
+		defer debug.SetGCPercent(debug.SetGCPercent(-1))
+		runtime.GOMAXPROCS(workers + 1)
+	} else {
+		runtime.GOMAXPROCS(2 * workers) // as many again for the handshakes
+	}
 	cfg.workers = workers
 	begin := time.Now()
 	ws := make([]*worker, workers)
@@ -103,6 +111,7 @@ type worker struct {
 	family int
 	view   *view // for -live
 	had    seen  // by -give-up-over
+	shaken shaken
 	id     int
 	conns  []*conn
 	free   []int // idle connections, last used first
@@ -188,6 +197,9 @@ func (w *worker) run() {
 		// faster than a nap would otherwise wait for the end of one.
 		if n == 0 && (w.owed == 0 || now >= end) {
 			sleep(wait)
+		}
+		if w.tls != nil && w.shaken.n.Load() > 0 {
+			w.pickUp()
 		}
 		n = w.look()
 		for k := range n {
@@ -279,6 +291,12 @@ func (w *worker) write(i int) {
 	c.r.reset()
 	c.state = waiting
 	b := w.reqs[c.req]
+	if c.tls != nil {
+		if _, err := c.tls.Write(b); err != nil {
+			w.lost(i, "write: "+err.Error())
+		}
+		return
+	}
 	n, e := write(c.fd, b)
 	if e != 0 {
 		w.lost(i, "write: "+e.Error())
@@ -298,12 +316,20 @@ func (w *worker) event(i int) {
 			w.fail(i, "connect: "+syscall.Errno(e).Error())
 			return
 		}
+		if w.tls != nil {
+			w.shake(i)
+			return
+		}
 		if err := w.reading(c.fd, i); err != nil {
 			w.fail(i, "poll: "+err.Error())
 			return
 		}
 		w.write(i)
 	case waiting:
+		if c.tls != nil {
+			w.readTLS(i)
+			return
+		}
 		n, e := read(c.fd, w.buf)
 		switch {
 		case e == syscall.EAGAIN:
@@ -322,13 +348,21 @@ func (w *worker) event(i int) {
 			}
 		}
 	case idle:
-		// The server closed a connection between requests, which it may.
-		w.drop(i)
-		for j, f := range w.free {
-			if f == i {
-				w.free = append(w.free[:j], w.free[j+1:]...)
-				break
-			}
+		if c.tls != nil {
+			w.readTLS(i)
+			return
+		}
+		w.idleGone(i)
+	}
+}
+
+// idleGone is a connection the server closed between requests, which it may.
+func (w *worker) idleGone(i int) {
+	w.drop(i)
+	for j, f := range w.free {
+		if f == i {
+			w.free = append(w.free[:j], w.free[j+1:]...)
+			break
 		}
 	}
 }
@@ -352,6 +386,8 @@ func (w *worker) drop(i int) {
 	if c.state != closed {
 		syscall.Close(c.fd)
 		c.state = closed
+		w.wireBytes(c)
+		c.tls, c.sock = nil, nil
 	}
 }
 
@@ -373,7 +409,11 @@ func (w *worker) finish(i int) {
 	if ok && len(w.needle) > 0 && c.r.code < 300 && !bytes.Contains(plain(c.r.body), w.needle) {
 		w.rpcFailed++
 	}
-	w.in += c.r.size
+	if c.tls != nil {
+		w.wireBytes(c)
+	} else {
+		w.in += c.r.size
+	}
 	w.record(c, ok)
 	if c.r.close {
 		w.drop(i)
@@ -385,6 +425,14 @@ func (w *worker) finish(i int) {
 		if now := w.now(); now < w.start+w.duration {
 			w.send(now)
 		}
+	}
+}
+
+// wireBytes counts what c sent and got since the last call, over TLS.
+func (w *worker) wireBytes(c *conn) {
+	if c.sock != nil {
+		w.in, w.out = w.in+c.sock.in, w.out+c.sock.out
+		c.sock.in, c.sock.out = 0, 0
 	}
 }
 

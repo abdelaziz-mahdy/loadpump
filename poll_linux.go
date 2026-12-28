@@ -20,7 +20,7 @@ func (p *poller) open() (err error) {
 
 // connecting asks for news once connection i is up, or has failed.
 func (p *poller) connecting(fd, i int) error {
-	return syscall.EpollCtl(p.fd, syscall.EPOLL_CTL_ADD, fd, &syscall.EpollEvent{Events: syscall.EPOLLOUT, Fd: int32(i)})
+	return syscall.EpollCtl(p.fd, syscall.EPOLL_CTL_ADD, fd, &syscall.EpollEvent{Events: syscall.EPOLLOUT | syscall.EPOLLONESHOT, Fd: int32(i)})
 }
 
 // reading asks for news when connection i, now up, has something to read.
