@@ -234,14 +234,13 @@ func main() {
 	timeout := flag.Duration("timeout", 60*time.Second, "give up on a reply after this long")
 	threads := flag.Int("threads", runtime.NumCPU(), "worker threads")
 	must := flag.String("body-must-contain", "", "count 2xx replies without this text as failed")
-	spin := flag.Bool("spin", false, "never sleep: use when the server shares the machine, so it does not pay to wake loadpump")
 	asJSON := flag.Bool("json", false, "print the full result as JSON")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: loadpump [flags] http://host/path\n       loadpump [flags] -targets file\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	cfg := config{rate: *rate, duration: int64(*duration), timeout: int64(*timeout), needle: []byte(*must), spin: *spin}
+	cfg := config{rate: *rate, duration: int64(*duration), timeout: int64(*timeout), needle: []byte(*must)}
 	if err := input(*targets, flag.Args(), &cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "loadpump:", err)
 		os.Exit(2)

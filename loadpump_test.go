@@ -252,13 +252,13 @@ func TestSendsTheLastOnes(t *testing.T) {
 	}
 }
 
-func TestSpinAndOwnHost(t *testing.T) {
+func TestOwnHost(t *testing.T) {
 	cfg := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "example.test" || r.UserAgent() != "loadpump" {
 			w.WriteHeader(400)
 		}
 	}, target{Method: "GET", URL: "/", Header: map[string][]string{"host": {"example.test"}}})
-	cfg.rate, cfg.spin = 1000, true
+	cfg.rate = 1000
 	if s := attack(cfg, 50, 2); s.Success != 1000 {
 		t.Fatalf("%+v", s)
 	}
