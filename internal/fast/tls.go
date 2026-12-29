@@ -120,7 +120,11 @@ type handshake struct {
 func (w *worker) shake(i int) {
 	c := w.conns[i]
 	c.state = shaking
-	c.sock = &sock{fd: c.fd, shaking: true, deadline: w.begin.Add(time.Duration(c.sent + w.Timeout))}
+	limit := w.Timeout
+	if c.early {
+		limit = w.patience()
+	}
+	c.sock = &sock{fd: c.fd, shaking: true, deadline: w.begin.Add(time.Duration(c.sent + limit))}
 	c.tls = tls.Client(c.sock, w.tls)
 	go func() {
 		w.shaken.add(handshake{i, c.tls.HandshakeContext(context.Background())})
@@ -145,7 +149,7 @@ func (w *worker) pickUp() {
 		} else if err := w.reading(w.conns[h.conn].fd, h.conn); err != nil {
 			w.fail(h.conn, "poll: "+err.Error())
 		} else {
-			w.write(h.conn)
+			w.up(h.conn)
 		}
 	}
 }

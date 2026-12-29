@@ -30,6 +30,7 @@ type link struct {
 	queue    []int  // conns with a request the link cannot take yet
 	in, out  []byte // a frame not yet complete; what is not yet written
 	dirty    bool   // is in worker.dirty
+	dials    bool   // counts in worker.dialing
 	replaced bool   // the server is closing it: finish what it has
 	answered bool
 	heard    bool // has had the server's settings
@@ -119,6 +120,8 @@ func (w *worker) h2Dial() *link {
 }
 
 func (w *worker) h2Open(l *link) {
+	l.dials = true
+	w.dialing++
 	fd, err := socket(w.family)
 	if err != nil {
 		w.h2Gone(l, "socket: "+err.Error())
@@ -253,9 +256,9 @@ func (w *worker) h2Forget(i int) {
 }
 
 // h2Sweep gives up on links that do not come up.
-func (w *worker) h2Sweep(now int64) {
+func (w *worker) h2Sweep(now, limit int64) {
 	for _, l := range w.h2.links {
-		if l != nil && l.state == connecting && now-l.since > w.Timeout {
+		if l != nil && l.state == connecting && now-l.since > limit {
 			w.h2Gone(l, "timeout")
 		}
 	}
@@ -305,6 +308,7 @@ func (w *worker) h2Close(l *link) {
 	if l.fd >= 0 {
 		syscall.Close(l.fd)
 	}
+	w.h2Dialed(l)
 	l.state = closed
 	w.h2.links[l.id] = nil
 	w.h2.unused = append(w.h2.unused, l.id)
@@ -318,6 +322,7 @@ func (w *worker) h2Close(l *link) {
 // h2Gone is a link that broke. As with HTTP/1.1, a GET is sent once more if
 // the link had worked before and nothing of the reply had come.
 func (w *worker) h2Gone(l *link, why string) {
+	w.refused = true
 	lost := l.queue
 	l.queue = nil
 	for _, s := range l.slots {
@@ -343,7 +348,11 @@ func (w *worker) h2Gone(l *link, why string) {
 
 func (w *worker) h2Shake(l *link) {
 	l.state = shaking
-	l.sock = &sock{fd: l.fd, shaking: true, hold: true, deadline: w.begin.Add(time.Duration(l.since + w.Timeout))}
+	limit := w.Timeout
+	if len(l.queue) == 0 { // opened before the run
+		limit = w.patience()
+	}
+	l.sock = &sock{fd: l.fd, shaking: true, hold: true, deadline: w.begin.Add(time.Duration(l.since + limit))}
 	l.tls = tls.Client(l.sock, w.tls)
 	go func() {
 		err := l.tls.HandshakeContext(context.Background())
@@ -359,8 +368,16 @@ func (w *worker) h2Up(l *link) {
 		w.h2Gone(l, "poll: "+err.Error())
 		return
 	}
+	w.h2Dialed(l)
 	l.state = waiting
 	w.h2Mark(l)
+}
+
+func (w *worker) h2Dialed(l *link) {
+	if l.dials {
+		l.dials = false
+		w.dialing--
+	}
 }
 
 func (w *worker) h2Shaken(h handshake) {

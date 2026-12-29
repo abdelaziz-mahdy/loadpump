@@ -35,8 +35,10 @@ type conn struct {
 	req   int   // index into the request list
 	due   int64 // when the request should have gone out
 	sent  int64 // when it did
-	used  bool  // has answered at least once
+	used  bool  // has answered, or was open before its first request
 	retry bool
+	early bool // opened before the run: has no request yet
+	dials bool // counts in worker.dialing
 	r     reply
 	tls   *tls.Conn // nil = plain HTTP
 	sock  *sock     // under tls
@@ -129,6 +131,7 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 		defer debug.SetGCPercent(debug.SetGCPercent(-1))
 		runtime.GOMAXPROCS(workers + 1)
 	} else {
+		defer debug.SetGCPercent(debug.SetGCPercent(25))
 		runtime.GOMAXPROCS(workers + runtime.NumCPU()) // the rest is for the handshakes
 	}
 	cfg.workers = workers
@@ -140,19 +143,25 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 		l = load.Watch(cfg.Live, workers, cfg.Rate, nil)
 		defer l.Finish()
 	}
-	var wg sync.WaitGroup
+	var wg, opened sync.WaitGroup
+	opened.Add(workers)
+	start := make(chan struct{})
 	for i := range ws {
 		c := *cfg
 		c.conns = share(conns, workers, i) * cfg.Streams
 		c.quota = share(cfg.Requests, workers, i)
-		ws[i] = &worker{setup: &c, id: i, begin: begin}
+		ws[i] = &worker{setup: &c, id: i, begin: begin, opened: &opened, start: start}
 		all[i] = &ws[i].Stats
-		all[i].Start = int64(20 * time.Millisecond)
 		if l != nil {
 			ws[i].view = l.Views[i]
 		}
 		wg.Go(ws[i].run)
 	}
+	opened.Wait()
+	for _, s := range all {
+		s.Start = int64(time.Since(begin) + 2*time.Millisecond)
+	}
+	close(start)
 	wg.Wait()
 	s := load.Summarize(all)
 	s.Engine = "fast"
@@ -169,11 +178,11 @@ func Run(config load.Config, conns, workers int) (load.Summary, error) {
 
 // threads is how many a rate needs. Each looks for replies all the time, so
 // one too many costs processor time and makes no number better. One can send
-// over 100,000 requests a second, so this leaves it mostly idle.
+// over 100,000 requests a second, so this leaves it half idle.
 func threads(rate float64) int {
 	n := runtime.NumCPU()
 	if rate > 0 {
-		n = min(n, int(math.Ceil(rate/25_000)))
+		n = min(n, int(math.Ceil(rate/50_000)))
 	}
 	return n
 }
@@ -218,10 +227,15 @@ type worker struct {
 	conns  []*conn
 	free   []int // idle connections, last used first
 	begin  time.Time
-	next   int // requests taken from the schedule so far
-	busy   int
-	owed   int // closed loop: requests to send after a failure
-	buf    []byte
+	opened *sync.WaitGroup // done once this worker's connections are open
+	start  chan struct{}   // closed once everyone's are
+
+	dialing int  // connections being opened
+	refused bool // one could not be opened
+	next    int  // requests taken from the schedule so far
+	busy    int
+	owed    int // closed loop: requests to send after a failure
+	buf     []byte
 }
 
 func (w *worker) now() int64 { return int64(time.Since(w.begin)) }
@@ -235,6 +249,9 @@ func (w *worker) run() {
 	}
 	w.to, w.family = sockaddr(w.addr)
 	w.h2.hello = h2Hello()
+	w.openUp()
+	w.opened.Done()
+	<-w.start
 	end := w.Start + w.Duration
 	if w.Rate == 0 {
 		for w.now() < w.Start {
@@ -269,6 +286,10 @@ func (w *worker) run() {
 				if len(w.free) == 0 && w.busy >= w.setup.conns {
 					break // all in use: fall behind, and send fewer
 				}
+				if len(w.free) == 0 && w.dialing >= w.dialsAtOnce() && !w.NoKeepAlive {
+					over = false // there will be room for this one
+					break
+				}
 				w.send(due)
 			}
 		}
@@ -287,7 +308,7 @@ func (w *worker) run() {
 				end, over = now, true
 			}
 			if w.Http2 {
-				w.h2Sweep(now)
+				w.h2Sweep(now, w.Timeout)
 			}
 			for i, c := range w.conns {
 				if (c.state == waiting || c.state == connecting) && now-c.sent > w.Timeout {
@@ -315,17 +336,7 @@ func (w *worker) run() {
 		if n == 0 && (w.owed == 0 || now >= end) {
 			pause.For(wait)
 		}
-		if w.tls != nil && w.shaken.n.Load() > 0 {
-			w.pickUp()
-		}
-		n = w.look()
-		for k := range n {
-			if i := w.poller.conn(k); w.Http2 {
-				w.h2Event(i)
-			} else {
-				w.event(i)
-			}
-		}
+		n = w.news()
 	}
 	for w.Rate > 0 && w.due(w.next) < end {
 		w.next++
@@ -342,6 +353,79 @@ func (w *worker) run() {
 		}
 	}
 	syscall.Close(w.poller.fd)
+}
+
+// news deals with what has arrived, and returns on how many connections.
+func (w *worker) news() int {
+	if w.tls != nil && w.shaken.n.Load() > 0 {
+		w.pickUp()
+	}
+	n := w.look()
+	for k := range n {
+		if i := w.poller.conn(k); w.Http2 {
+			w.h2Event(i)
+		} else {
+			w.event(i)
+		}
+	}
+	return n
+}
+
+// dialsAtOnce is how many connections may be opening. A server keeps a short
+// list of new ones, often 128 long. One that finds it full is dropped, and
+// tries again only a second later.
+func (w *worker) dialsAtOnce() int { return max(1, 100/w.workers) }
+
+// openUp opens connections before the clock starts, so that no request waits
+// for one: all of them in a closed loop, and otherwise enough for replies that
+// take 10 ms. The run opens more if it needs them.
+func (w *worker) openUp() {
+	want := w.setup.conns
+	if w.Rate > 0 {
+		want = min(want, share(int(math.Ceil(w.Rate/100)), w.workers, w.id))
+	}
+	if w.Http2 {
+		want = (want + w.Streams - 1) / w.Streams
+	}
+	if w.NoKeepAlive {
+		return
+	}
+	for {
+		// The run itself reports what is wrong, so one failure ends this.
+		for want > 0 && w.dialing < w.dialsAtOnce() && !w.refused {
+			want--
+			if w.Http2 {
+				l := w.h2Dial()
+				l.answered = true
+				w.h2.home = append(w.h2.home, l)
+				w.h2Open(l)
+			} else {
+				w.conns = append(w.conns, w.newConn())
+				c := w.conns[len(w.conns)-1]
+				c.early, c.sent = true, w.now()
+				w.dial(len(w.conns) - 1)
+			}
+		}
+		if w.dialing == 0 {
+			return
+		}
+		pause.For(nap)
+		w.news()
+		w.h2Flush()
+		w.h2Sweep(w.now(), w.patience())
+		for i, c := range w.conns {
+			if c.state == connecting && w.now()-c.sent > w.patience() {
+				w.fail(i, "timeout")
+			}
+		}
+	}
+}
+
+// patience is how long a connection may take to open before the run.
+func (w *worker) patience() int64 { return min(w.Timeout, int64(2*time.Second)) }
+
+func (w *worker) newConn() *conn {
+	return &conn{state: closed, r: reply{keep: len(w.Needle) > 0}}
 }
 
 // more reports whether -n leaves a request to send.
@@ -363,7 +447,8 @@ func (w *worker) due(i int) int64 {
 // woken by the reply, and the kernel does that work on the core that sent it:
 // the server's, when both run on one machine. That made servers look up to 40%
 // slower than they are. Asking without a pause is no better, as the
-// server's core then has to wait for its lock.
+// server's core then has to wait for its lock. Longer naps when no reply is on
+// its way let the processor doze off, and made replies take ten times as long.
 const nap = int64(20 * time.Microsecond)
 
 // send puts the next request on an idle connection, or on a new one.
@@ -384,7 +469,7 @@ func (w *worker) send(due int64) {
 		}
 		if i < 0 {
 			i = len(w.conns)
-			w.conns = append(w.conns, &conn{state: closed, r: reply{keep: len(w.Needle) > 0}})
+			w.conns = append(w.conns, w.newConn())
 		}
 	}
 	c := w.conns[i]
@@ -400,6 +485,8 @@ func (w *worker) send(due int64) {
 
 func (w *worker) dial(i int) {
 	c := w.conns[i]
+	c.dials = true
+	w.dialing++
 	fd, err := socket(w.family)
 	if err != nil {
 		c.state = closed
@@ -415,6 +502,19 @@ func (w *worker) dial(i int) {
 	if err := w.connecting(fd, i); err != nil {
 		w.fail(i, "poll: "+err.Error())
 	}
+}
+
+// up is called once connection i is open.
+func (w *worker) up(i int) {
+	c := w.conns[i]
+	c.dials = false
+	w.dialing--
+	if c.early {
+		c.early, c.used, c.state = false, true, idle
+		w.free = append(w.free, i)
+		return
+	}
+	w.write(i)
 }
 
 func (w *worker) write(i int) {
@@ -455,7 +555,7 @@ func (w *worker) event(i int) {
 			w.fail(i, "poll: "+err.Error())
 			return
 		}
-		w.write(i)
+		w.up(i)
 	case waiting:
 		if c.tls != nil {
 			w.readTLS(i)
@@ -514,6 +614,10 @@ func (w *worker) lost(i int, why string) {
 
 func (w *worker) drop(i int) {
 	c := w.conns[i]
+	if c.dials {
+		c.dials = false
+		w.dialing--
+	}
 	if w.Http2 {
 		w.h2Forget(i)
 		c.state = closed
@@ -528,6 +632,10 @@ func (w *worker) drop(i int) {
 func (w *worker) fail(i int, why string) {
 	c := w.conns[i]
 	w.drop(i)
+	if c.early {
+		c.early, w.refused = false, true
+		return
+	}
 	w.Errs[why]++
 	c.r.code = 0
 	w.record(c, false)

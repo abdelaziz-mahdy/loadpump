@@ -8,24 +8,25 @@ Most requests a second each tool can send:
 
 | | HTTP | HTTPS | HTTP/2 | Memory |
 |---|--:|--:|--:|--:|
-| **loadpump** | **632,000** | **532,000** | **476,000** | 11 to 20 MB |
-| [h2load](https://nghttp2.org/documentation/h2load-howto.html) | 580,000 | 436,000 | 391,000 | 88 to 94 MB |
-| [wrk](https://github.com/wg/wrk) | 580,000 | 472,000 | – | 9 to 16 MB |
-| [oha](https://github.com/hatoo/oha) | 537,000 | 447,000 | 359,000 | 327 to 457 MB |
-| [bombardier](https://github.com/codesenberg/bombardier) | 400,000 | 366,000 | 37,000 | 10 to 38 MB |
-| [vegeta](https://github.com/tsenart/vegeta) | 93,000 | 107,000 | 57,000 | 36 to 43 MB |
+| **loadpump** | **633,000** | **540,000** | **477,000** | 10 to 18 MB |
+| [wrk](https://github.com/wg/wrk) | 585,000 | 468,000 | – | 7 to 19 MB |
+| [h2load](https://nghttp2.org/documentation/h2load-howto.html) | 579,000 | 439,000 | 393,000 | 88 to 96 MB |
+| [oha](https://github.com/hatoo/oha) | 532,000 | 448,000 | 358,000 | 298 to 464 MB |
+| [bombardier](https://github.com/codesenberg/bombardier) | 401,000 | 368,000 | 37,000 | 12 to 42 MB |
+| [vegeta](https://github.com/tsenart/vegeta) | 93,000 | 107,000 | 57,000 | 37 to 43 MB |
 
 At a fixed 50,000 requests a second:
 
-| | p99 it reports | Its own CPU per request | Server CPU per request | Memory |
-|---|--:|--:|--:|--:|
-| **loadpump** | **0.11 ms** | **13.7 µs** | **12.8 µs** | 8 MB |
-| h2load | – | 14.0 µs | 17.3 µs | 49 MB |
-| [wrk2](https://github.com/giltene/wrk2) | 2.81 ms | 22.8 µs | 23.4 µs | 7 MB |
-| bombardier | 2.20 ms | 24.5 µs | 20.9 µs | 12 MB |
-| oha | 1.81 ms | 29.3 µs | 21.5 µs | 60 MB |
-| vegeta | 1.00 ms | 53.0 µs | 16.1 µs | 35 MB |
+| | p99 over HTTP | p99 over HTTPS | Its own CPU per request | Server CPU per request | Memory |
+|---|--:|--:|--:|--:|--:|
+| **loadpump** | **0.10 ms** | **0.11 ms** | **9.2 µs** | **13.3 µs** | 8 MB |
+| h2load | – | – | 13.5 µs | 16.3 µs | 49 MB |
+| [wrk2](https://github.com/giltene/wrk2) | 2.91 ms | 43.74 ms | 21.1 µs | 21.2 µs | 8 MB |
+| bombardier | 2.02 ms | 1.94 ms | 24.0 µs | 20.6 µs | 13 MB |
+| oha | 2.32 ms | 21.06 ms | 31.8 µs | 23.8 µs | 62 MB |
+| vegeta | 0.85 ms | 1,582 ms | 52.1 µs | 16.3 µs | 34 MB |
 
+wrk2 and vegeta did not reach the rate over HTTPS. CPU and memory are over HTTP.
 Same nginx and same 4 cores for each tool, median of 3 runs
 ([details](#check-the-numbers)). The server is the same in every row, so a
 higher p99 is delay the tool added, and extra server time is work the tool
@@ -108,7 +109,7 @@ the top: they had reached the load tool's limit, not their own.
 The faster tools each missed something we needed: a fixed request rate, reads
 and writes in one run, or latency precise enough to tell fast servers apart.
 
-## Four things worth knowing
+## Five things worth knowing
 
 - **It has two engines**, and picks the faster one that can do the job. The fast
   one sends to one host, on Linux and macOS: the numbers here are its. The
@@ -122,6 +123,9 @@ and writes in one run, or latency precise enough to tell fast servers apart.
   arrives. When both run on one machine, waking them is work for the server's
   core, and the server looks slower than it is. loadpump takes naps of 20
   microseconds on its own timer instead.
+- **Connections open before the clock starts**, so a slow handshake is not
+  counted as latency. More open during the run if the rate needs them, at most
+  100 at a time. (The fast engine only.)
 - **Check `failed` and `unsent`** before trusting a latency. `unsent` means the
   server was too slow for the rate, and every connection was in use.
 
