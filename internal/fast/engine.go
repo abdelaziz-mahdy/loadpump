@@ -265,16 +265,24 @@ func (w *worker) run() {
 	}
 	sweep := w.Start
 	over := false
-	n := 0 // how many connections had news at the last look
+	late := -1 // how many requests may still go out once the time is up
+	n := 0     // how many connections had news at the last look
 	for {
 		now := w.now()
 		wait := nap
 		if w.Rate > 0 && !over {
 			// The pass that finds the time up still sends what came due
-			// since the last one, on whatever connections are left.
+			// since the last one, on whatever connections are left: at most
+			// one on each, or a server that falls behind gets load for longer.
 			over = now >= end
+			if over && late < 0 {
+				late = w.setup.conns - w.busy
+			}
 			for {
 				due := w.due(w.next)
+				if over && late == 0 {
+					break
+				}
 				if due >= end {
 					wait = min(wait, max(end-now, 0))
 					break
@@ -289,6 +297,9 @@ func (w *worker) run() {
 				if len(w.free) == 0 && w.dialing >= w.dialsAtOnce() && !w.NoKeepAlive {
 					over = false // there will be room for this one
 					break
+				}
+				if over {
+					late--
 				}
 				w.send(due)
 			}
