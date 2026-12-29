@@ -184,6 +184,7 @@ func TestStopsOnTime(t *testing.T) {
 	if fast.Missing != "" {
 		t.Skip(fast.Missing)
 	}
+	exact(t)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 	}))
@@ -300,6 +301,7 @@ func TestNoHTTP2(t *testing.T) {
 }
 
 func TestTwoHosts(t *testing.T) {
+	exact(t)
 	var a, b atomic.Int64
 	one := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { a.Add(1) }))
 	defer one.Close()
