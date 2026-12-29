@@ -37,8 +37,9 @@ type conn struct {
 	sent  int64 // when it did
 	used  bool  // has answered, or was open before its first request
 	retry bool
-	early bool // opened before the run: has no request yet
-	dials bool // counts in worker.dialing
+	early bool  // opened before the run: has no request yet
+	dials bool  // counts in worker.dialing
+	since int64 // when it was dialed
 	r     reply
 	tls   *tls.Conn // nil = plain HTTP
 	sock  *sock     // under tls
@@ -230,9 +231,11 @@ type worker struct {
 	opened *sync.WaitGroup // done once this worker's connections are open
 	start  chan struct{}   // closed once everyone's are
 
-	dialing int  // connections being opened
-	refused bool // one could not be opened
-	next    int  // requests taken from the schedule so far
+	dialing int   // connections being opened
+	waits   []int // of those, the ones a request waits for, oldest first
+	spare   int   // connections being opened that no request waits for
+	refused bool  // one could not be opened
+	next    int   // requests taken from the schedule so far
 	busy    int
 	owed    int // closed loop: requests to send after a failure
 	buf     []byte
@@ -276,7 +279,7 @@ func (w *worker) run() {
 			// one on each, or a server that falls behind gets load for longer.
 			over = now >= end
 			if over && late < 0 {
-				late = w.setup.conns - w.busy
+				late = max(0, w.setup.conns-w.busy-w.spare)
 			}
 			for {
 				due := w.due(w.next)
@@ -291,10 +294,10 @@ func (w *worker) run() {
 					wait = min(wait, due-now)
 					break
 				}
-				if len(w.free) == 0 && w.busy >= w.setup.conns {
+				if len(w.free) == 0 && w.busy+w.spare >= w.setup.conns {
 					break // all in use: fall behind, and send fewer
 				}
-				if len(w.free) == 0 && w.dialing >= w.dialsAtOnce() && !w.NoKeepAlive {
+				if len(w.free) == 0 && !w.NoKeepAlive && !w.mayDial(now) {
 					over = false // there will be room for this one
 					break
 				}
@@ -359,7 +362,7 @@ func (w *worker) run() {
 		}
 	}
 	for _, c := range w.conns {
-		if c.state != closed && !w.Http2 {
+		if c.state != closed && c.state != shaking && !w.Http2 {
 			syscall.Close(c.fd)
 		}
 	}
@@ -386,6 +389,28 @@ func (w *worker) news() int {
 // list of new ones, often 128 long. One that finds it full is dropped, and
 // tries again only a second later.
 func (w *worker) dialsAtOnce() int { return max(1, 100/w.workers) }
+
+// lostAfter is when a connection that is not up yet no longer counts as
+// opening: the server has most likely dropped it, and the system tries again
+// after a second.
+const lostAfter = int64(20 * time.Millisecond)
+
+// mayDial reports whether a request that finds no idle connection may open one
+// now. Some servers close a connection after 100 requests, so many are replaced
+// at once and some get dropped. Without lostAfter those would hold up every
+// request for a second, also the ones another connection could take.
+func (w *worker) mayDial(now int64) bool {
+	n := w.dialing
+	if n < w.dialsAtOnce() {
+		return true
+	}
+	for _, c := range w.conns {
+		if c.state == connecting && c.dials && now-c.since > lostAfter {
+			n--
+		}
+	}
+	return n < w.dialsAtOnce()
+}
 
 // openUp opens connections before the clock starts, so that no request waits
 // for one: all of them in a closed loop, and otherwise enough for replies that
@@ -414,6 +439,7 @@ func (w *worker) openUp() {
 				w.conns = append(w.conns, w.newConn())
 				c := w.conns[len(w.conns)-1]
 				c.early, c.sent = true, w.now()
+				w.spare++
 				w.dial(len(w.conns) - 1)
 			}
 		}
@@ -496,7 +522,7 @@ func (w *worker) send(due int64) {
 
 func (w *worker) dial(i int) {
 	c := w.conns[i]
-	c.dials = true
+	c.dials, c.since = true, w.now()
 	w.dialing++
 	fd, err := socket(w.family)
 	if err != nil {
@@ -506,6 +532,9 @@ func (w *worker) dial(i int) {
 	}
 	syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
 	c.fd, c.state, c.used = fd, connecting, false
+	if w.Rate > 0 && !c.early {
+		w.waits = append(w.waits, i)
+	}
 	if err := syscall.Connect(fd, w.to); err != nil && err != syscall.EINPROGRESS {
 		w.fail(i, "connect: "+err.Error())
 		return
@@ -522,6 +551,7 @@ func (w *worker) up(i int) {
 	w.dialing--
 	if c.early {
 		c.early, c.used, c.state = false, true, idle
+		w.spare--
 		w.free = append(w.free, i)
 		return
 	}
@@ -645,6 +675,7 @@ func (w *worker) fail(i int, why string) {
 	w.drop(i)
 	if c.early {
 		c.early, w.refused = false, true
+		w.spare--
 		return
 	}
 	w.Errs[why]++
@@ -670,7 +701,7 @@ func (w *worker) finish(i int) {
 	w.record(c, ok)
 	if c.r.close || w.NoKeepAlive {
 		w.drop(i)
-	} else {
+	} else if !w.takeOver(i) {
 		c.state = idle
 		w.free = append(w.free, i)
 	}
@@ -679,6 +710,27 @@ func (w *worker) finish(i int) {
 			w.send(now)
 		}
 	}
+}
+
+// takeOver gives connection i, which is done, the request that has waited
+// longest for a new connection, if any. That connection becomes a spare. Go's
+// client and most others do the same: it matters when the server drops new
+// connections, as each then takes a second to open.
+func (w *worker) takeOver(i int) bool {
+	for len(w.waits) > 0 {
+		o := w.conns[w.waits[0]]
+		w.waits = w.waits[1:]
+		if o.state != connecting || !o.dials || o.early {
+			continue
+		}
+		c := w.conns[i]
+		c.req, c.due, c.sent, c.retry = o.req, o.due, w.now(), o.retry
+		o.early = true
+		w.spare++
+		w.write(i)
+		return true
+	}
+	return false
 }
 
 // wireBytes counts what c sent and got since the last call, over TLS.
