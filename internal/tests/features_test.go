@@ -178,6 +178,29 @@ func TestOpensFirst(t *testing.T) {
 	}
 }
 
+// A server that falls behind while connections still open gets no load beyond
+// the time, other than the last request on each connection.
+func TestStopsOnTime(t *testing.T) {
+	if fast.Missing != "" {
+		t.Skip(fast.Missing)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+	}))
+	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		time.Sleep(300 * time.Millisecond)
+		return nil, nil
+	}}
+	srv.StartTLS()
+	defer srv.Close()
+	cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: srv.URL}}, Streams: 1, Rate: 40_000,
+		Duration: int64(400 * time.Millisecond), Timeout: int64(5 * time.Second), Insecure: true}
+	s := must(t, fast.Run)(cfg, 2000, 2)
+	if s.SpanS > 1.7 || s.Requests+s.Unsent != 16_000 || s.Success != s.Requests {
+		t.Errorf("%.2f s, %d sent, %d unsent, %d good", s.SpanS, s.Requests, s.Unsent, s.Success)
+	}
+}
+
 // What a TLS server may do to a connection: close it, break it off, send
 // replies over several records, or not answer the handshake.
 func TestTLSTrouble(t *testing.T) {
