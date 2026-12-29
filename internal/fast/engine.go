@@ -283,8 +283,12 @@ func (w *worker) run() {
 					wait = min(wait, due-now)
 					break
 				}
-				if len(w.free) == 0 && (w.busy >= w.setup.conns || w.dialing >= w.dialsAtOnce() && !w.NoKeepAlive) {
+				if len(w.free) == 0 && w.busy >= w.setup.conns {
 					break // all in use: fall behind, and send fewer
+				}
+				if len(w.free) == 0 && w.dialing >= w.dialsAtOnce() && !w.NoKeepAlive {
+					over = false // there will be room for this one
+					break
 				}
 				w.send(due)
 			}

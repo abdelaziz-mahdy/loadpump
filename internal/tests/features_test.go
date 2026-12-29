@@ -148,7 +148,12 @@ func TestOpensFirst(t *testing.T) {
 	exact(t)
 	for _, http2 := range []bool{false, true} {
 		var conns atomic.Int64
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		slow := false
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			if slow {
+				time.Sleep(500 * time.Millisecond)
+			}
+		}))
 		srv.EnableHTTP2 = true
 		srv.Config.IdleTimeout = 100 * time.Millisecond
 		srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
@@ -163,6 +168,12 @@ func TestOpensFirst(t *testing.T) {
 		s := must(t, fast.Run)(cfg, 100, 2)
 		if s.Success != 600 || conns.Load() < 20 || s.LatencyMs["p90"] > 100 {
 			t.Errorf("http2=%v: %d connections, %+v", http2, conns.Load(), s)
+		}
+		// Slow replies need more connections than may open at once. Requests
+		// wait for them, and all go out, also after the time is up.
+		cfg.Rate, slow = 2000, true
+		if s := must(t, fast.Run)(cfg, 1000, 2); s.Success != 600 {
+			t.Errorf("http2=%v, slow: %+v", http2, s)
 		}
 	}
 }
