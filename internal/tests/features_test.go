@@ -139,6 +139,34 @@ func TestHTTPS(t *testing.T) {
 	}
 }
 
+// Connections open before the clock starts: a slow handshake is no latency.
+// They wait open, and one that the server closes meanwhile is no failure.
+func TestOpensFirst(t *testing.T) {
+	if fast.Missing != "" {
+		t.Skip(fast.Missing)
+	}
+	exact(t)
+	for _, http2 := range []bool{false, true} {
+		var conns atomic.Int64
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.EnableHTTP2 = true
+		srv.Config.IdleTimeout = 100 * time.Millisecond
+		srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			conns.Add(1)
+			time.Sleep(150 * time.Millisecond)
+			return nil, nil
+		}}
+		srv.StartTLS()
+		defer srv.Close()
+		cfg := load.Config{Targets: []load.Target{{Method: "GET", URL: srv.URL}}, Http2: http2, Streams: 1, Rate: 2000,
+			Duration: int64(300 * time.Millisecond), Timeout: int64(5 * time.Second), Insecure: true}
+		s := must(t, fast.Run)(cfg, 100, 2)
+		if s.Success != 600 || conns.Load() < 20 || s.LatencyMs["p90"] > 100 {
+			t.Errorf("http2=%v: %d connections, %+v", http2, conns.Load(), s)
+		}
+	}
+}
+
 // What a TLS server may do to a connection: close it, break it off, send
 // replies over several records, or not answer the handshake.
 func TestTLSTrouble(t *testing.T) {
