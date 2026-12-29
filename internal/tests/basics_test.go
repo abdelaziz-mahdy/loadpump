@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,14 @@ func serve(t testing.TB, h http.HandlerFunc, targets ...load.Target) load.Config
 		t.Fatal(err)
 	}
 	return cfg
+}
+
+// exact marks a test that only holds on a machine that keeps time. GitHub's
+// Macs do not: a 20 ms sleep takes 35 ms there.
+func exact(t *testing.T) {
+	if os.Getenv("SLOW_MACHINE") != "" {
+		t.Skip("needs a machine that keeps time")
+	}
 }
 
 type engineFunc func(load.Config, int, int) load.Summary
@@ -77,6 +86,7 @@ func TestOpenLoopSendsTheRate(t *testing.T) {
 // A server with a fixed delay: latency must show it, and a closed loop's rate
 // must be conns / delay.
 func TestClosedLoopLatency(t *testing.T) {
+	exact(t)
 	both(t, func(t *testing.T, run engineFunc) {
 		var served, now, most atomic.Int64
 		cfg := serve(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -99,6 +109,7 @@ func TestClosedLoopLatency(t *testing.T) {
 
 // A stall must count against every request due during it, sent or not.
 func TestOpenLoopCountsTheWait(t *testing.T) {
+	exact(t)
 	both(t, func(t *testing.T, run engineFunc) {
 		var gate atomic.Bool
 		cfg := serve(t, func(http.ResponseWriter, *http.Request) {
