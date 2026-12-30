@@ -8,26 +8,26 @@ Most requests a second each tool can send:
 
 | | HTTP | HTTPS | HTTP/2 | Memory |
 |---|--:|--:|--:|--:|
-| **loadpump** | **633,000** | **540,000** | **477,000** | 10 to 18 MB |
-| [wrk](https://github.com/wg/wrk) | 585,000 | 468,000 | – | 7 to 19 MB |
-| [h2load](https://nghttp2.org/documentation/h2load-howto.html) | 579,000 | 439,000 | 393,000 | 88 to 96 MB |
-| [oha](https://github.com/hatoo/oha) | 532,000 | 448,000 | 358,000 | 298 to 464 MB |
-| [bombardier](https://github.com/codesenberg/bombardier) | 401,000 | 368,000 | 37,000 | 12 to 42 MB |
-| [vegeta](https://github.com/tsenart/vegeta) | 93,000 | 107,000 | 57,000 | 37 to 43 MB |
+| **loadpump** | **627,000** | **535,000** | **499,000** | 10 to 17 MB |
+| [wrk](https://github.com/wg/wrk) | 578,000 | 469,000 | – | 9 to 17 MB |
+| [h2load](https://nghttp2.org/documentation/h2load-howto.html) | 574,000 | 436,000 | 393,000 | 88 to 98 MB |
+| [oha](https://github.com/hatoo/oha) | 524,000 | 452,000 | 361,000 | 760 to 1,146 MB |
+| [bombardier](https://github.com/codesenberg/bombardier) | 401,000 | 365,000 | 38,000 | 12 to 54 MB |
+| [vegeta](https://github.com/tsenart/vegeta) | 92,000 | 108,000 | 57,000 | 37 to 45 MB |
 
 At a fixed 50,000 requests a second:
 
 | | p99 over HTTP | p99 over HTTPS | Its own CPU per request | Server CPU per request | Memory |
 |---|--:|--:|--:|--:|--:|
-| **loadpump** | **0.10 ms** | **0.11 ms** | **9.2 µs** | **13.3 µs** | 8 MB |
-| h2load | – | – | 13.5 µs | 16.3 µs | 49 MB |
-| [wrk2](https://github.com/giltene/wrk2) | 2.91 ms | 43.74 ms | 21.1 µs | 21.2 µs | 8 MB |
-| bombardier | 2.02 ms | 1.94 ms | 24.0 µs | 20.6 µs | 13 MB |
-| oha | 2.32 ms | 21.06 ms | 31.8 µs | 23.8 µs | 62 MB |
-| vegeta | 0.85 ms | 1,582 ms | 52.1 µs | 16.3 µs | 34 MB |
+| **loadpump** | **0.10 ms** | **0.11 ms** | **7.7 µs** | **11.2 µs** | 8 MB |
+| h2load | – | – | 13.2 µs | 16.2 µs | 59 MB |
+| [wrk2](https://github.com/giltene/wrk2) | 3.16 ms | 12.50 ms | 20.8 µs | 21.4 µs | 7 MB |
+| bombardier | 2.18 ms | 2.03 ms | 24.3 µs | 20.7 µs | 12 MB |
+| oha | 1.83 ms | 12.58 ms | 30.6 µs | 22.8 µs | 75 MB |
+| vegeta | 1.31 ms | 2,460 ms | 54.8 µs | 16.2 µs | 40 MB |
 
 wrk2 and vegeta did not reach the rate over HTTPS. CPU and memory are over HTTP.
-Same nginx and same 4 cores for each tool, median of 3 runs
+Same nginx and same 4 cores for each tool, median of 5 runs
 ([details](#check-the-numbers)). The server is the same in every row, so a
 higher p99 is delay the tool added, and extra server time is work the tool
 caused.
@@ -134,7 +134,7 @@ and writes in one run, or latency precise enough to tell fast servers apart.
 - **HTTP/3:** h2load or oha, built with it.
 - **WebSockets, gRPC, or flows with branches and loops:**
   [k6](https://github.com/grafana/k6), which runs JavaScript. For plain flows
-  loadpump sends about 1.5 times as many requests.
+  loadpump sends about 1.7 times as many requests.
 
 ## Check the numbers
 
@@ -150,7 +150,7 @@ compare/compare.py known   # a server with known delays that counts its requests
 5 ms, or 50 ms for 2% of requests. loadpump reported a p50 of 5.11 ms and a p99
 of 50.33 ms, and the server counted every request it said it sent.
 
-Measured on 2026-12-28 on an Apple M2 Pro in Docker, with 128 connections, 4
+Measured with 0.5.2 on 2026-12-30 on an Apple M2 Pro in Docker, with 128 connections, 4
 cores for the tool and 5 for the server. loadpump, h2load and wrk are close
 enough on plain HTTP that another machine could swap them.
 
